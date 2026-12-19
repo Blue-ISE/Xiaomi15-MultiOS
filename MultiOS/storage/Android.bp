@@ -1,0 +1,169 @@
+// Xiaomi15-MultiOS
+// Copyright 2026 Xiaomi15-MultiOS Contributors
+//
+// Original project:
+// https://github.com/Blue-ISE/Xiaomi15-MultiOS
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// Storage libraries built separately from the sealed diagnostic worker.
+// Existing libraries retain their sealed interfaces. The separate product
+// caller below activates an existing single-A pool from a trusted installed
+// profile; no profile, initialization or Android mount authority is installed.
+// Source sharing only: the separately selected normal Android target uses the
+// same implementation with fixed vendor paths, without a Recovery image edge.
+filegroup {
+    name: "multios_storage_vendor_sources",
+    srcs: [
+        "native/block_graph.c", "native/block_inventory.c", "native/gpt_identity.c",
+        "native/disk_identity.c", "native/disk_reader.c", "native/activation_txn.c",
+        "native/txn_hash.c", "native/dm_partial.c", "native/existing_activation.c",
+        "native/production_profile.c", "native/production_cold.c", "native/production_runtime.c", "native/production_source.c",
+        "native/effective_fstab.c",
+        "native/shared_boot.c", "native/shared_capacity.c",
+        "native/backup_pairing.c", "native/backup_revoke.c",
+    ],
+    visibility: ["//vendor/multios/startup:__pkg__"],
+}
+
+filegroup {
+    name: "multios_storage_vendor_entry",
+    srcs: ["native/production_activate_vendor_main.c"],
+    visibility: ["//vendor/multios/startup:__pkg__"],
+}
+
+cc_library_headers {
+    name: "multios_storage_vendor_headers",
+    vendor_available: true,
+    export_include_dirs: ["native"],
+    visibility: ["//vendor/multios/startup:__pkg__"],
+}
+
+cc_defaults {
+    name: "multios_storage_readonly_recovery_defaults",
+    enabled: select((soong_config_variable("multios_recovery", "native_only"), arch()), {
+        ("true", "arm64"): true,
+        (default, default): false,
+    }),
+    recovery: true,
+    host_supported: false,
+    compile_multilib: "64",
+    c_std: "gnu11",
+    cflags: ["-Wall", "-Wextra", "-Werror"],
+    export_include_dirs: ["native"],
+}
+
+cc_library_static {
+    name: "libmultios_block_preflight",
+    defaults: ["multios_storage_readonly_recovery_defaults"],
+    srcs: ["native/block_graph.c", "native/block_inventory.c"],
+}
+
+cc_library_static {
+    name: "libmultios_gpt_identity",
+    defaults: ["multios_storage_readonly_recovery_defaults"],
+    srcs: ["native/gpt_identity.c"],
+}
+
+cc_library_static {
+    name: "libmultios_disk_reader",
+    defaults: ["multios_storage_readonly_recovery_defaults"],
+    srcs: ["native/disk_identity.c", "native/disk_reader.c"],
+    static_libs: ["libmultios_block_preflight", "libmultios_gpt_identity"],
+}
+
+cc_library_static {
+    name: "libmultios_activation_txn",
+    defaults: ["multios_storage_readonly_recovery_defaults"],
+    srcs: ["native/activation_txn.c", "native/txn_hash.c", "native/dm_partial.c"],
+}
+
+cc_library_static {
+    name: "libmultios_existing_activation",
+    defaults: ["multios_storage_readonly_recovery_defaults"],
+    srcs: ["native/existing_activation.c"],
+    static_libs: ["libmultios_activation_txn", "libmultios_thin_profile"],
+}
+
+cc_library_static {
+    name: "libmultios_production_activation",
+    defaults: ["multios_storage_readonly_recovery_defaults"],
+    srcs: ["native/production_profile.c", "native/production_cold.c", "native/production_runtime.c", "native/production_source.c", "native/backup_revoke.c"],
+    static_libs: ["libmultios_existing_activation", "libmultios_disk_reader", "libmultios_activation_txn", "libmultios_backup_pairing"],
+    shared_libs: ["libexpat"],
+}
+
+// Explicit maintenance-only selection. This does not start a service, mount
+// Backup, publish a version or install a restore writer in either boot path.
+cc_library_static {
+    name: "libmultios_backup_export",
+    defaults: ["multios_storage_readonly_recovery_defaults"],
+    srcs: ["native/backup_export.c", "native/backup_cold_publication.c"],
+    static_libs: ["libmultios_production_activation", "libmultios_disk_reader", "libmultios_backup_worker"],
+    shared_libs: ["libexpat"],
+}
+
+// Explicit independent current-pairing component. No service/caller/installed
+// profile selects this writer; actual Backup mount/maintenance integration is
+// required before it can protect any writable activation or physical restore.
+cc_library_static {
+    name: "libmultios_backup_pairing",
+    defaults: ["multios_storage_readonly_recovery_defaults"],
+    srcs: ["native/backup_pairing.c", "native/txn_hash.c"],
+}
+
+// Explicit Recovery maintenance selection for the existing ctypes glue.
+// Reuses the exact static implementation; no fixture/service/product install.
+cc_library_shared {
+    name: "libmultios_backup_pairing_ffi",
+    defaults: ["multios_storage_readonly_recovery_defaults"],
+    srcs: ["native/backup_profile_binding.c", "native/production_profile.c"],
+    whole_static_libs: ["libmultios_backup_pairing"],
+}
+
+// Explicit native maintenance callback. Its authenticated capsule/library pins
+// and continuously live cold export context are provided by a trusted caller.
+// No product package, service, request path or physical restore is installed.
+cc_library_static {
+    name: "libmultios_backup_worker",
+    defaults: ["multios_storage_readonly_recovery_defaults"],
+    srcs: ["native/backup_worker.c"],
+    static_libs: ["libmultios_production_activation", "libmultios_activation_txn"],
+}
+
+// Default has no pins and refuses. Explicit bundle configuration supplies the
+// generated header through Soong; configured-without-header is a compile error.
+cc_library_static {
+    name: "libmultios_backup_installation",
+    defaults: ["multios_storage_readonly_recovery_defaults"],
+    srcs: ["native/backup_installation.c"],
+    header_libs: select(soong_config_variable("multios_recovery", "backup_installation"), {
+        "true": ["multios_backup_installation_pins"],
+        default: [],
+    }),
+    cflags: select(soong_config_variable("multios_recovery", "backup_installation"), {
+        "true": ["-DMULTIOS_BACKUP_INSTALLATION_CONFIGURED=1"],
+        default: [],
+    }),
+    static_libs: ["libmultios_backup_worker", "libmultios_production_activation"],
+}
+
+cc_binary {
+    name: "multios-backup-publish",
+    defaults: ["multios_storage_readonly_recovery_defaults"],
+    srcs: ["native/backup_maintenance_main.c"],
+    static_libs: ["libmultios_backup_installation", "libmultios_backup_export", "libmultios_backup_worker",
+        "libmultios_production_activation", "libmultios_existing_activation", "libmultios_disk_reader",
+        "libmultios_block_preflight", "libmultios_gpt_identity", "libmultios_activation_txn",
+        "libmultios_thin_profile", "libmultios_backup_pairing"],
+    shared_libs: ["libexpat"],
+}
+
+cc_binary {
+    name: "multios-thin-activate",
+    defaults: ["multios_storage_readonly_recovery_defaults"],
+    srcs: ["native/production_activate_main.c"],
+    static_libs: ["libmultios_production_activation", "libmultios_existing_activation", "libmultios_disk_reader",
+        "libmultios_block_preflight", "libmultios_gpt_identity", "libmultios_activation_txn", "libmultios_thin_profile", "libmultios_backup_pairing"],
+    shared_libs: ["libexpat"],
+}

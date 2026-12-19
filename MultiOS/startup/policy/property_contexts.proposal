@@ -1,0 +1,2 @@
+# Exact nonpersistent property; no wildcard or persistent readiness state.
+vendor.multios.a.ready u:object_r:vendor_multios_ready_prop:s0 exact bool

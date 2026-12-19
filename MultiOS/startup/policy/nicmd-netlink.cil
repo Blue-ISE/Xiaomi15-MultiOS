@@ -1,0 +1,4 @@
+; OS4 vendor NICM predates the P16 netlink_xperm execution path.
+; Interface create/delete/query plus IPv4 address add/delete, preserving all
+; existing policy and enforcing status. No wildcard, domain or ioctl grant.
+(allowx vendor_nicmd self (nlmsg netlink_route_socket (0x10 0x11 0x12 0x14 0x15)))

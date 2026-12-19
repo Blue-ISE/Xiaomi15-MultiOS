@@ -1,0 +1,21 @@
+{
+  "sdk_version": "3.3.0",
+  "npm_tarball_integrity": "sha512-iM3xJ/XHzshp6GuRj0WAURN86Q2mEDVxGFbdDSs+OqnDjLP9KVsmkPdqqL3ibu/Gbr9uDaIDuOqli4XCFy01Pw==",
+  "files": {
+    "webroot/kernelsu.js": {
+      "source": "https://registry.npmjs.org/kernelsu/-/kernelsu-3.3.0.tgz#package/index.js",
+      "sha256": "35d1da95e89db19398a1e848a98ec20ad72b4d85964033341d57dc2b7d39da36",
+      "bytes": 8762
+    },
+    "third_party/IBootControl.aidl": {
+      "source": "https://android.googlesource.com/platform/hardware/interfaces/+/android-16.0.0_r1/boot/aidl/aidl_api/android.hardware.boot/1/android/hardware/boot/IBootControl.aidl?format=TEXT",
+      "sha256": "b94e0de5aa02b9733513311e018a0a89f4951d0b746c64ec8686d75b7491d70d",
+      "bytes": 2306
+    },
+    "third_party/LICENSE.Apache-2.0": {
+      "source": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "bytes": 11358
+    }
+  }
+}

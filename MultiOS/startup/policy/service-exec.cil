@@ -1,0 +1,25 @@
+; Offline proposal, appended after ready-boundary.cil; installed nowhere.
+; Fixed init services already request explicit seclabels. Expand AOSP
+; domain_trans, not domain_auto_trans: no new default type transitions.
+(allow init vendor_multios_thin_exec (file (getattr open read execute map)))
+(allow init vendor_multios_thin (process (transition siginh rlimitinh)))
+(allow vendor_multios_thin vendor_multios_thin_exec (file (entrypoint open read execute getattr map)))
+(dontaudit init vendor_multios_thin (process (noatsecure)))
+
+(allow init vendor_multios_ready_exec (file (getattr open read execute map)))
+(allow init vendor_multios_ready (process (transition siginh rlimitinh)))
+(allow vendor_multios_ready vendor_multios_ready_exec (file (entrypoint open read execute getattr map)))
+(dontaudit init vendor_multios_ready (process (noatsecure)))
+
+; The pinned cold tool has the same trusted exec label; fexecve stays in
+; the activation domain. The observer uses original OS4 getprop -> toolbox.
+(allow vendor_multios_thin vendor_multios_thin_exec (file (execute_no_trans)))
+(allow vendor_multios_ready toolbox_exec (file (getattr open read execute map execute_no_trans)))
+
+; security_getenforce() opens selinuxfs/enforce read-only. Directory search,
+; self context, init FDs, libc and version-property reads already come from
+; stock domain rules. No policy/enforcing write or capabilities are added.
+(allow vendor_multios_thin selinuxfs (file (getattr open read)))
+(allow vendor_multios_thin vendor_multios_config_file (dir (getattr open read search)))
+
+; This is execution plumbing only, not UFS/DM/lock/fstab service authority.

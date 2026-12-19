@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'">
+  <title>MultiOS 系统切换</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <p class="eyebrow">XIAOMI 15 · MULTIOS</p>
+    <h1>切换系统</h1>
+    <section class="systems" aria-label="系统状态">
+      <article><span>当前系统</span><strong id="current">读取中</strong><small id="currentSlot">—</small></article>
+      <div class="arrow" aria-hidden="true">↓</div>
+      <article><span>切换到</span><strong id="target">读取中</strong><small id="targetSlot">—</small></article>
+    </section>
+    <p class="hint">重启进入另一套系统，两边各自的数据会保留。</p>
+    <p id="message" role="status" aria-live="polite">正在读取设备状态…</p>
+    <button id="switch" disabled>切换系统</button>
+    <button id="refresh" class="secondary">刷新状态</button>
+    <dialog id="confirm">
+      <h2 id="confirmTitle">确认切换</h2>
+      <p>手机将立即重启，请先保存正在进行的操作。</p>
+      <div class="dialogButtons"><button id="cancel" class="secondary">取消</button><button id="proceed">确认并重启</button></div>
+    </dialog>
+  </main>
+  <script type="module" src="main.js"></script>
+</body>
+</html>

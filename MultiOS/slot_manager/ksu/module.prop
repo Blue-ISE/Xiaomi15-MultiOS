@@ -1,0 +1,6 @@
+id=multios_switch
+name=MultiOS 系统切换
+version=1.0.2
+versionCode=10002
+author=Xiaomi15-MultiOS Contributors
+description=Xiaomi 15 OS4 A 与 PixelOS B 双系统切换；两边密码跨槽解锁已通过验证，打开网页界面确认后重启切换。

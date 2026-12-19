@@ -1,0 +1,38 @@
+From 55a0fbd2ac3fe8f61a30ea697b2eb3034f6778c8 Mon Sep 17 00:00:00 2001
+From: LongPing Wei <weilongping@oppo.com>
+Date: Wed, 30 Jul 2025 14:17:19 +0800
+Subject: [PATCH] dm: set DM_TARGET_PASSES_CRYPTO feature for dm-thin
+
+dm-thin obviously can pass through inline crypto support.
+
+Signed-off-by: LongPing Wei <weilongping@oppo.com>
+Signed-off-by: Mikulas Patocka <mpatocka@redhat.com>
+---
+ drivers/md/dm-thin.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/md/dm-thin.c b/drivers/md/dm-thin.c
+index 05cf4e3f2bbea2..007bb93e5fca68 100644
+--- a/drivers/md/dm-thin.c
++++ b/drivers/md/dm-thin.c
+@@ -4111,8 +4111,8 @@ static void pool_io_hints(struct dm_target *ti, struct queue_limits *limits)
+ static struct target_type pool_target = {
+ 	.name = "thin-pool",
+ 	.features = DM_TARGET_SINGLETON | DM_TARGET_ALWAYS_WRITEABLE |
+-		    DM_TARGET_IMMUTABLE,
+-	.version = {1, 23, 0},
++		    DM_TARGET_IMMUTABLE | DM_TARGET_PASSES_CRYPTO,
++	.version = {1, 24, 0},
+ 	.module = THIS_MODULE,
+ 	.ctr = pool_ctr,
+ 	.dtr = pool_dtr,
+@@ -4497,7 +4497,8 @@ static void thin_io_hints(struct dm_target *ti, struct queue_limits *limits)
+ 
+ static struct target_type thin_target = {
+ 	.name = "thin",
+-	.version = {1, 23, 0},
++	.features = DM_TARGET_PASSES_CRYPTO,
++	.version = {1, 24, 0},
+ 	.module	= THIS_MODULE,
+ 	.ctr = thin_ctr,
+ 	.dtr = thin_dtr,

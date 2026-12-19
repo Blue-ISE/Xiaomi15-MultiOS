@@ -1,0 +1,56 @@
+name: 机型与 ROM 适配
+description: 提出适配请求，或记录独立测试环境中的兼容性。
+title: "[适配] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这里是公开讨论区。安全问题请走 SECURITY.md 中的私密渠道。
+        请只填脱敏信息，不要上传原始日志、账号、序列号、分区表、密钥或镜像。
+  - type: input
+    id: model
+    attributes:
+      label: 机型与平台
+      description: 填写公开型号、设备代号、SoC、存储档位，不要填写本机标识。
+    validations:
+      required: true
+  - type: textarea
+    id: versions
+    attributes:
+      label: 系统与内核
+      description: 注明 ROM 构建版本、Android 版本和已知内核版本。未知项可留作未知。
+    validations:
+      required: true
+  - type: dropdown
+    id: stage
+    attributes:
+      label: 当前进度
+      options:
+        - 仅提出需求
+        - 离线分析
+        - 已编译
+        - 隔离环境验证
+        - 已有真机观察
+    validations:
+      required: true
+  - type: textarea
+    id: differences
+    attributes:
+      label: 与小米 15 基线的差异
+      description: 可注明分区、文件系统、恢复环境、源码可用性及已有适配项目。请勿上传固件。
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: 证据与待解决问题
+      description: 已有测试请注明提交版本、测试范围和结果。仅提需求时写明希望实现的目标。
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 公开前确认
+      options:
+        - label: 已检查内容和附件，不含个人信息、设备唯一标识、敏感数据或未公开的安全问题。
+          required: true

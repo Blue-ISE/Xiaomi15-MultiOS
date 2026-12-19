@@ -1,0 +1,486 @@
+diff --git a/include/linux/dm-thin-capacity.h b/include/linux/dm-thin-capacity.h
+--- a/include/linux/dm-thin-capacity.h
++++ b/include/linux/dm-thin-capacity.h
+@@ -0,0 +1,42 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_DM_THIN_CAPACITY_H
++#define _LINUX_DM_THIN_CAPACITY_H
++
++#include <linux/kconfig.h>
++#include <linux/types.h>
++
++struct block_device;
++
++/* Reporting snapshot only: no reservation, write admission or GC guarantee. */
++enum dm_thin_capacity_state {
++	DM_THIN_CAPACITY_NOT_THIN,
++	DM_THIN_CAPACITY_HEALTHY,
++	DM_THIN_CAPACITY_UNAVAILABLE,
++};
++
++struct dm_thin_capacity {
++	enum dm_thin_capacity_state state;
++	int error;
++	u32 thin_id;
++	u32 chunk_sectors;
++	dev_t thin_dev, pool_dev, data_dev, metadata_dev;
++	u64 data_total_blocks, data_free_blocks;
++	/* Metadata blocks are 4096 bytes; status free already excludes reserve. */
++	u64 metadata_total_blocks, metadata_status_free_blocks;
++	u64 metadata_internal_reserve_blocks;
++	u64 transaction_id;
++};
++
++#if IS_REACHABLE(CONFIG_DM_THIN_PROVISIONING)
++int dm_thin_get_capacity(struct block_device *top, struct dm_thin_capacity *out);
++#else
++static inline int dm_thin_get_capacity(struct block_device *top,
++				       struct dm_thin_capacity *out)
++{
++	*out = (struct dm_thin_capacity) {
++		.state = DM_THIN_CAPACITY_NOT_THIN,
++	};
++	return 0;
++}
++#endif
++#endif
+diff --git a/drivers/md/dm-thin-metadata.h b/drivers/md/dm-thin-metadata.h
+--- a/drivers/md/dm-thin-metadata.h
++++ b/drivers/md/dm-thin-metadata.h
+@@ -31,6 +31,7 @@
+  */
+ #define THIN_METADATA_NEEDS_CHECK_FLAG (1 << 0)
+ 
++struct dm_thin_capacity;
+ struct dm_pool_metadata;
+ struct dm_thin_device;
+ 
+@@ -173,6 +174,10 @@
+ /*
+  * Queries.
+  */
++/* One root_lock generation; does not commit or change pool state. */
++int dm_pool_get_capacity(struct dm_pool_metadata *pmd,
++			 struct dm_thin_capacity *out);
++
+ bool dm_thin_changed_this_transaction(struct dm_thin_device *td);
+ 
+ bool dm_pool_changed_this_transaction(struct dm_pool_metadata *pmd);
+diff --git a/drivers/md/dm-thin-metadata.c b/drivers/md/dm-thin-metadata.c
+--- a/drivers/md/dm-thin-metadata.c
++++ b/drivers/md/dm-thin-metadata.c
+@@ -11,6 +11,7 @@
+ #include "persistent-data/dm-space-map-disk.h"
+ #include "persistent-data/dm-transaction-manager.h"
+ 
++#include <linux/dm-thin-capacity.h>
+ #include <linux/list.h>
+ #include <linux/device-mapper.h>
+ #include <linux/workqueue.h>
+@@ -1923,6 +1924,48 @@
+ 	return r;
+ }
+ 
++int dm_pool_get_capacity(struct dm_pool_metadata *pmd,
++			 struct dm_thin_capacity *out)
++{
++	int r = -EIO;
++	dm_block_t total_data, free_data, total_meta, free_meta;
++
++	down_read(&pmd->root_lock);
++	if (pmd->fail_io)
++		goto out;
++	r = dm_sm_get_nr_blocks(pmd->data_sm, &total_data);
++	if (r)
++		goto out;
++	r = dm_sm_get_nr_free(pmd->data_sm, &free_data);
++	if (r)
++		goto out;
++	r = dm_sm_get_nr_blocks(pmd->metadata_sm, &total_meta);
++	if (r)
++		goto out;
++	r = dm_sm_get_nr_free(pmd->metadata_sm, &free_meta);
++	if (r)
++		goto out;
++	if (free_data > total_data || free_meta > total_meta) {
++		r = -EUCLEAN;
++		goto out;
++	}
++
++	out->data_total_blocks = total_data;
++	out->data_free_blocks = free_data;
++	out->metadata_total_blocks = total_meta;
++	out->metadata_internal_reserve_blocks = pmd->metadata_reserve;
++	out->metadata_status_free_blocks = free_meta > pmd->metadata_reserve ?
++					free_meta - pmd->metadata_reserve : 0;
++	out->transaction_id = pmd->trans_id;
++	if (pmd->flags & THIN_METADATA_NEEDS_CHECK_FLAG)
++		r = -EUCLEAN;
++	else if (!out->metadata_status_free_blocks)
++		r = -ENOSPC;
++out:
++	up_read(&pmd->root_lock);
++	return r;
++}
++
+ int dm_pool_get_free_block_count(struct dm_pool_metadata *pmd, dm_block_t *result)
+ {
+ 	int r = -EINVAL;
+diff --git a/drivers/md/dm-thin.c b/drivers/md/dm-thin.c
+--- a/drivers/md/dm-thin.c
++++ b/drivers/md/dm-thin.c
+@@ -8,8 +8,10 @@
+ #include "dm-thin-metadata.h"
+ #include "dm-bio-prison-v1.h"
+ #include "dm.h"
++#include "dm-core.h"
+ 
+ #include <linux/device-mapper.h>
++#include <linux/dm-thin-capacity.h>
+ #include <linux/dm-io.h>
+ #include <linux/dm-kcopyd.h>
+ #include <linux/jiffies.h>
+@@ -4562,6 +4564,153 @@
+ 
+ /*----------------------------------------------------------------*/
+ 
++
++/*
++ * Resolve only identity-sized linear/default-key wrappers. Hold every table's
++ * SRCU read section until the leaf snapshot is complete; private target state
++ * never escapes this driver. No target messages, commits or I/O are issued.
++ */
++#define CAPACITY_MAX_DEPTH 4
++
++struct capacity_child {
++	struct block_device *bdev;
++	sector_t len;
++	unsigned int count;
++	bool invalid;
++};
++
++static int capacity_child_device(struct dm_target *ti, struct dm_dev *dev,
++				 sector_t start, sector_t len, void *context)
++{
++	struct capacity_child *child = context;
++
++	child->count++;
++	if (child->count != 1) {
++		child->invalid = true;
++		return -EOPNOTSUPP;
++	}
++	/* Discover a thin child even when this wrapper's geometry is invalid. */
++	child->bdev = dev->bdev;
++	child->len = len;
++	child->invalid = start || len != ti->len;
++	return 0;
++}
++
++static int capacity_from_bdev(struct block_device *bdev,
++			      struct dm_thin_capacity *out,
++			      dev_t *visited, unsigned int depth)
++{
++	struct mapped_device *md;
++	struct dm_table *table;
++	struct dm_target *ti;
++	struct thin_c *tc;
++	struct pool *pool;
++	struct capacity_child child = {};
++	int srcu_idx, r = 0;
++	unsigned int i;
++	bool suspended;
++	enum pool_mode mode;
++
++	if (depth >= CAPACITY_MAX_DEPTH)
++		return -ELOOP;
++	for (i = 0; i < depth; i++)
++		if (visited[i] == bdev->bd_dev)
++			return -ELOOP;
++	visited[depth] = bdev->bd_dev;
++	md = dm_get_md(bdev->bd_dev);
++	if (!md)
++		return 0;
++	table = dm_get_live_table(md, &srcu_idx);
++	if (!table || table->num_targets != 1) {
++		r = -EOPNOTSUPP;
++		goto out_table;
++	}
++	ti = dm_table_get_target(table, 0);
++	if (ti->type == &thin_target) {
++		out->state = DM_THIN_CAPACITY_UNAVAILABLE;
++		tc = ti->private;
++		pool = tc->pool;
++		out->thin_id = tc->dev_id;
++		out->thin_dev = bdev->bd_dev;
++		out->pool_dev = tc->pool_dev->bdev->bd_dev;
++		out->data_dev = pool->data_dev->bd_dev;
++		out->metadata_dev = pool->md_dev->bd_dev;
++		out->chunk_sectors = pool->sectors_per_block;
++		if (ti->begin || ti->len != bdev_nr_sectors(bdev) ||
++		    tc->origin_dev) {
++			r = -EOPNOTSUPP;
++			goto out_table;
++		}
++		spin_lock_irq(&pool->lock);
++		suspended = pool->suspended;
++		spin_unlock_irq(&pool->lock);
++		mode = READ_ONCE(pool->pf.mode);
++		if (suspended || dm_suspended_md(md) ||
++		    dm_suspended_internally_md(md) || mode != PM_WRITE) {
++			r = -EBUSY;
++			goto out_table;
++		}
++		r = dm_pool_get_capacity(pool->pmd, out);
++		if (r)
++			goto out_table;
++		/* Catch a state transition observed across the metadata snapshot. */
++		spin_lock_irq(&pool->lock);
++		suspended = pool->suspended;
++		spin_unlock_irq(&pool->lock);
++		if (suspended || dm_suspended_md(md) ||
++		    dm_suspended_internally_md(md) ||
++		    READ_ONCE(pool->pf.mode) != PM_WRITE) {
++			r = -EBUSY;
++			goto out_table;
++		}
++		out->state = DM_THIN_CAPACITY_HEALTHY;
++		goto out_table;
++	}
++	if ((strcmp(ti->type->name, "default-key") &&
++	     strcmp(ti->type->name, "linear")) || !ti->type->iterate_devices)
++		goto out_table;
++	r = ti->type->iterate_devices(ti, capacity_child_device, &child);
++	if (!child.bdev) {
++		r = r ?: -EOPNOTSUPP;
++		goto out_table;
++	}
++	child.invalid |= r || child.count != 1 || ti->begin ||
++			 ti->len != bdev_nr_sectors(bdev) ||
++			 child.len != bdev_nr_sectors(child.bdev);
++	suspended = dm_suspended_md(md) || dm_suspended_internally_md(md);
++	r = capacity_from_bdev(child.bdev, out, visited, depth + 1);
++	suspended |= dm_suspended_md(md) || dm_suspended_internally_md(md);
++	if (out->state != DM_THIN_CAPACITY_NOT_THIN && suspended && !r)
++		r = -EBUSY;
++	/*
++	 * An unsupported wrapper over ordinary storage remains not-thin.
++	 * Once a thin leaf is found, invalid geometry must never expose the
++	 * filesystem's logical free space, including on its first query.
++	 */
++	if (out->state != DM_THIN_CAPACITY_NOT_THIN && child.invalid && !r)
++		r = -EOPNOTSUPP;
++out_table:
++	dm_put_live_table(md, srcu_idx);
++	dm_put(md);
++	return r;
++}
++
++int dm_thin_get_capacity(struct block_device *top, struct dm_thin_capacity *out)
++{
++	dev_t visited[CAPACITY_MAX_DEPTH];
++	int r;
++
++	if (!top || !out)
++		return -EINVAL;
++	memset(out, 0, sizeof(*out));
++	r = capacity_from_bdev(top, out, visited, 0);
++	out->error = r;
++	if (r && out->state != DM_THIN_CAPACITY_NOT_THIN)
++		out->state = DM_THIN_CAPACITY_UNAVAILABLE;
++	return r;
++}
++EXPORT_SYMBOL_GPL(dm_thin_get_capacity);
++
+ static int __init dm_thin_init(void)
+ {
+ 	int r = -ENOMEM;
+diff --git a/fs/f2fs/f2fs.h b/fs/f2fs/f2fs.h
+--- a/fs/f2fs/f2fs.h
++++ b/fs/f2fs/f2fs.h
+@@ -9,6 +9,7 @@
+ #define _LINUX_F2FS_H
+ 
+ #include <linux/uio.h>
++#include <linux/dm-thin-capacity.h>
+ #include <linux/types.h>
+ #include <linux/page-flags.h>
+ #include <linux/slab.h>
+@@ -1339,6 +1340,7 @@
+ 	SBI_IS_RESIZEFS,			/* resizefs is in process */
+ 	SBI_IS_FREEZING,			/* freezefs is in process */
+ 	SBI_IS_WRITABLE,			/* remove ro mountoption transiently */
++	SBI_SHARED_POOL_CAPACITY,		/* thin capacity recognized this mount */
+ 	MAX_SBI_FLAG,
+ };
+ 
+@@ -3711,6 +3713,14 @@
+ void f2fs_handle_error(struct f2fs_sb_info *sbi, unsigned char error);
+ void f2fs_handle_error_async(struct f2fs_sb_info *sbi, unsigned char error);
+ int f2fs_commit_super(struct f2fs_sb_info *sbi, bool recover);
++struct f2fs_shared_capacity {
++	struct dm_thin_capacity pool;
++	u64 current_reserved_blocks, root_reserved_blocks;
++	u64 free_budget_blocks, available_budget_blocks;
++};
++void f2fs_get_shared_capacity(struct f2fs_sb_info *sbi,
++			      struct f2fs_shared_capacity *out);
++
+ int f2fs_sync_fs(struct super_block *sb, int sync);
+ int f2fs_sanity_check_ckpt(struct f2fs_sb_info *sbi);
+ 
+diff --git a/fs/f2fs/debug.c b/fs/f2fs/debug.c
+--- a/fs/f2fs/debug.c
++++ b/fs/f2fs/debug.c
+@@ -422,6 +422,7 @@
+ 	[SBI_IS_RESIZEFS]	= "resizefs",
+ 	[SBI_IS_FREEZING]	= "freezefs",
+ 	[SBI_IS_WRITABLE]	= "writable",
++	[SBI_SHARED_POOL_CAPACITY] = "shared_pool_capacity",
+ };
+ 
+ static const char *ipu_mode_names[F2FS_IPU_MAX] = {
+diff --git a/fs/f2fs/super.c b/fs/f2fs/super.c
+--- a/fs/f2fs/super.c
++++ b/fs/f2fs/super.c
+@@ -1858,6 +1858,47 @@
+ }
+ #endif
+ 
++/*
++ * Values describe the current pool observation, not write-admission leases.
++ * Retain recognition for this mount so a later unavailable/replaced DM table
++ * cannot restore the filesystem's much larger logical free space.
++ */
++void f2fs_get_shared_capacity(struct f2fs_sb_info *sbi,
++			      struct f2fs_shared_capacity *out)
++{
++	u64 free_blocks;
++
++	memset(out, 0, sizeof(*out));
++	spin_lock(&sbi->stat_lock);
++	out->current_reserved_blocks = sbi->current_reserved_blocks;
++	out->root_reserved_blocks = F2FS_OPTION(sbi).root_reserved_blocks;
++	spin_unlock(&sbi->stat_lock);
++
++	dm_thin_get_capacity(sbi->sb->s_bdev, &out->pool);
++	if (out->pool.state != DM_THIN_CAPACITY_NOT_THIN)
++		set_sbi_flag(sbi, SBI_SHARED_POOL_CAPACITY);
++	else if (is_sbi_flag_set(sbi, SBI_SHARED_POOL_CAPACITY)) {
++		out->pool.state = DM_THIN_CAPACITY_UNAVAILABLE;
++		out->pool.error = out->pool.error ?: -ENODEV;
++	}
++	if (out->pool.state != DM_THIN_CAPACITY_HEALTHY)
++		return;
++	if (f2fs_is_multi_device(sbi) || !out->pool.chunk_sectors ||
++	    out->pool.data_free_blocks > U64_MAX / out->pool.chunk_sectors) {
++		out->pool.state = DM_THIN_CAPACITY_UNAVAILABLE;
++		out->pool.error = -EOPNOTSUPP;
++		return;
++	}
++	/* Divide sectors before converting to bytes to avoid u64 overflow. */
++	free_blocks = div_u64(out->pool.data_free_blocks *
++			     out->pool.chunk_sectors, sbi->blocksize >> SECTOR_SHIFT);
++	out->free_budget_blocks = free_blocks > out->current_reserved_blocks ?
++				  free_blocks - out->current_reserved_blocks : 0;
++	out->available_budget_blocks =
++		out->free_budget_blocks > out->root_reserved_blocks ?
++		out->free_budget_blocks - out->root_reserved_blocks : 0;
++}
++
+ static int f2fs_statfs(struct dentry *dentry, struct kstatfs *buf)
+ {
+ 	struct super_block *sb = dentry->d_sb;
+@@ -1865,6 +1906,7 @@
+ 	u64 id = huge_encode_dev(sb->s_bdev->bd_dev);
+ 	block_t total_count, user_block_count, start_count;
+ 	u64 avail_node_count;
++	struct f2fs_shared_capacity shared;
+ 	unsigned int total_valid_node_count;
+ 
+ 	total_count = le64_to_cpu(sbi->raw_super->block_count);
+@@ -1913,6 +1955,13 @@
+ 		f2fs_statfs_project(sb, F2FS_I(d_inode(dentry))->i_projid, buf);
+ 	}
+ #endif
++	f2fs_get_shared_capacity(sbi, &shared);
++	if (shared.pool.state != DM_THIN_CAPACITY_NOT_THIN) {
++		buf->f_bfree = min_t(u64, buf->f_bfree, shared.free_budget_blocks);
++		buf->f_bavail = min_t(u64, buf->f_bavail,
++					 shared.available_budget_blocks);
++		buf->f_ffree = min_t(u64, buf->f_ffree, buf->f_bavail);
++	}
+ 	return 0;
+ }
+ 
+@@ -4745,6 +4794,14 @@
+ 		goto free_devices;
+ 	}
+ 
++	{
++		struct dm_thin_capacity capacity;
++
++		dm_thin_get_capacity(sb->s_bdev, &capacity);
++		if (capacity.state != DM_THIN_CAPACITY_NOT_THIN)
++			set_sbi_flag(sbi, SBI_SHARED_POOL_CAPACITY);
++	}
++
+ 	err = f2fs_init_post_read_wq(sbi);
+ 	if (err) {
+ 		f2fs_err(sbi, "Failed to initialize post read workqueue");
+diff --git a/fs/f2fs/sysfs.c b/fs/f2fs/sysfs.c
+--- a/fs/f2fs/sysfs.c
++++ b/fs/f2fs/sysfs.c
+@@ -241,6 +241,37 @@
+ 	return len;
+ }
+ 
++static ssize_t shared_pool_capacity_show(struct f2fs_attr *a,
++					struct f2fs_sb_info *sbi, char *buf)
++{
++	struct f2fs_shared_capacity c;
++	struct dm_thin_capacity *p = &c.pool;
++	const char *state;
++
++	f2fs_get_shared_capacity(sbi, &c);
++	state = p->state == DM_THIN_CAPACITY_HEALTHY ? "healthy" :
++		p->state == DM_THIN_CAPACITY_UNAVAILABLE ? "unavailable" : "not_thin";
++	return sysfs_emit(buf,
++		"version=1 state=%s error=%d thin_id=%u thin_dev=%u:%u "
++		"pool_dev=%u:%u data_dev=%u:%u metadata_dev=%u:%u "
++		"chunk_sectors=%u metadata_block_bytes=4096 transaction=%llu "
++		"data_total_chunks=%llu data_free_chunks=%llu "
++		"metadata_total_blocks=%llu metadata_status_free_blocks=%llu "
++		"metadata_internal_reserve_blocks=%llu fs_block_bytes=%u "
++		"current_reserved_blocks=%llu root_reserved_blocks=%llu "
++		"free_budget_blocks=%llu available_budget_blocks=%llu enforcement=none\n",
++		state, p->error, p->thin_id, MAJOR(p->thin_dev), MINOR(p->thin_dev),
++		MAJOR(p->pool_dev), MINOR(p->pool_dev),
++		MAJOR(p->data_dev), MINOR(p->data_dev),
++		MAJOR(p->metadata_dev), MINOR(p->metadata_dev),
++		p->chunk_sectors, p->transaction_id,
++		p->data_total_blocks, p->data_free_blocks,
++		p->metadata_total_blocks, p->metadata_status_free_blocks,
++		p->metadata_internal_reserve_blocks, sbi->blocksize,
++		c.current_reserved_blocks, c.root_reserved_blocks,
++		c.free_budget_blocks, c.available_budget_blocks);
++}
++
+ static ssize_t current_reserved_blocks_show(struct f2fs_attr *a,
+ 					struct f2fs_sb_info *sbi, char *buf)
+ {
+@@ -1187,6 +1218,7 @@
+ F2FS_GENERAL_RO_ATTR(lifetime_write_kbytes);
+ F2FS_GENERAL_RO_ATTR(features);
+ F2FS_GENERAL_RO_ATTR(current_reserved_blocks);
++F2FS_GENERAL_RO_ATTR(shared_pool_capacity);
+ F2FS_GENERAL_RO_ATTR(unusable);
+ F2FS_GENERAL_RO_ATTR(encoding);
+ F2FS_GENERAL_RO_ATTR(encoding_flags);
+@@ -1305,6 +1337,7 @@
+ 	ATTR_LIST(features),
+ 	ATTR_LIST(reserved_blocks),
+ 	ATTR_LIST(current_reserved_blocks),
++	ATTR_LIST(shared_pool_capacity),
+ 	ATTR_LIST(encoding),
+ 	ATTR_LIST(encoding_flags),
+ 	ATTR_LIST(effective_lookup_mode),

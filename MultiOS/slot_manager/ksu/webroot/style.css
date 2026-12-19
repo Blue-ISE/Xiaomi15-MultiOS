@@ -1,0 +1,12 @@
+/*
+ * Xiaomi15-MultiOS
+ * Copyright 2026 Xiaomi15-MultiOS Contributors
+ *
+ * Original project:
+ * https://github.com/Blue-ISE/Xiaomi15-MultiOS
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+:root{color-scheme:light dark;font-family:system-ui,-apple-system,sans-serif;background:#f3f4f6;color:#171a20;--card:#fff;--muted:#5b6472;--accent:#245bdb;--line:#dce0e7}
+*{box-sizing:border-box}body{margin:0}main{max-width:520px;margin:auto;padding:30px 24px 36px;padding-top:max(30px,env(safe-area-inset-top))}.eyebrow{font-size:11px;letter-spacing:.13em;color:var(--muted);font-weight:700}h1{font-size:30px;margin:14px 0 26px}.systems{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:24px}article{display:grid;gap:8px}article span,small{color:var(--muted);font-size:13px}strong{font-size:25px;font-weight:650}.arrow{font-size:25px;color:var(--accent);margin:15px 0}.hint{font-size:14px;line-height:1.7;color:var(--muted);margin-top:22px}#message{font-size:13px;line-height:1.6;min-height:42px;overflow-wrap:anywhere}button{width:100%;min-height:50px;border:0;border-radius:12px;background:var(--accent);color:#fff;font:inherit;font-weight:600;margin-top:10px;padding:12px}button:disabled{opacity:.45}.secondary{background:transparent;color:var(--accent);border:1px solid var(--line)}button:focus-visible{outline:3px solid #88afff;outline-offset:3px}dialog{border:1px solid var(--line);border-radius:20px;padding:24px;max-width:min(90vw,440px);background:var(--card);color:inherit}dialog::backdrop{background:#0008}dialog p{line-height:1.7;color:var(--muted)}h2{font-size:21px;margin:0}.dialogButtons{display:flex;gap:12px}@media(prefers-color-scheme:dark){:root{background:#11151c;color:#eef1f6;--card:#1c222c;--muted:#abb5c5;--accent:#86acff;--line:#343e4d}button{color:#102044}.secondary{color:var(--accent)}}

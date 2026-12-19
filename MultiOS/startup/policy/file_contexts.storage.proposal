@@ -1,0 +1,8 @@
+# Block aliases are evaluated by stock ueventd with the block device's mode.
+/dev/block/(by-name|platform/.*/by-name)/multios_thin_meta -b u:object_r:vendor_multios_thin_meta_device:s0
+/dev/block/(by-name|platform/.*/by-name)/multios_pool_data -b u:object_r:vendor_multios_pool_data_device:s0
+/dev/block/(by-name|platform/.*/by-name)/multios_backup -b u:object_r:vendor_multios_backup_device:s0
+/dev/block/mapper/multios-data-a -b u:object_r:dm_device:s0
+/dev/multios-storage(/.*)? u:object_r:vendor_multios_runtime_file:s0
+/dev/multios-txn(/.*)? u:object_r:vendor_multios_txn_file:s0
+/dev/multios-capacity(/.*)? u:object_r:vendor_multios_capacity_file:s0

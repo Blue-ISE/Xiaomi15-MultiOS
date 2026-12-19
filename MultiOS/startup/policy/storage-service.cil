@@ -1,0 +1,117 @@
+; Offline fixed-caller proposal, appended after ready-boundary/service-exec.
+; Requires the exact single-new-domain platform assertion-set adapter.
+; No policy/image installer selects this file automatically.
+
+(type vendor_multios_runtime_file)
+(type vendor_multios_txn_file)
+(type vendor_multios_thin_meta_device)
+(type vendor_multios_pool_data_device)
+(type vendor_multios_backup_device)
+(type vendor_multios_backup_file)
+(type vendor_multios_backup_fs)
+(type vendor_multios_capacity_sysfs)
+(type vendor_multios_capacity_file)
+(roletype object_r vendor_multios_runtime_file)
+(roletype object_r vendor_multios_txn_file)
+(roletype object_r vendor_multios_thin_meta_device)
+(roletype object_r vendor_multios_pool_data_device)
+(roletype object_r vendor_multios_backup_device)
+(roletype object_r vendor_multios_backup_file)
+(roletype object_r vendor_multios_backup_fs)
+(roletype object_r vendor_multios_capacity_sysfs)
+(roletype object_r vendor_multios_capacity_file)
+(typeattributeset file_type (vendor_multios_capacity_file))
+(typeattributeset file_type (vendor_multios_runtime_file vendor_multios_txn_file vendor_multios_thin_meta_device vendor_multios_pool_data_device vendor_multios_backup_device vendor_multios_backup_file))
+(typeattributeset dev_type (vendor_multios_thin_meta_device vendor_multios_pool_data_device vendor_multios_backup_device))
+(typeattributeset fs_type (vendor_multios_backup_fs vendor_multios_capacity_sysfs))
+(typeattributeset contextmount_type (vendor_multios_backup_fs))
+(typeattributeset sysfs_type (vendor_multios_capacity_sysfs))
+
+; Existing mapper publication, private transaction/maintenance paths only.
+(typetransition vendor_multios_thin device dir "multios-storage" vendor_multios_runtime_file)
+(typetransition vendor_multios_thin device dir "multios-txn" vendor_multios_txn_file)
+(typetransition vendor_multios_thin device dir "multios-capacity" vendor_multios_capacity_file)
+; Root-private per-boot accounting, sealed 0444 before readiness. No app/domain
+; read grant or arbitrary path override; the later observer is separate work.
+(allow vendor_multios_thin vendor_multios_capacity_file (dir (create getattr open read search write add_name)))
+(allow vendor_multios_thin vendor_multios_capacity_file (file (create getattr open read write setattr)))
+(allow vendor_multios_thin proc (filesystem (getattr)))
+(typetransition vendor_multios_thin block_device blk_file "multios-data-a" dm_device)
+(allow vendor_multios_thin device (dir (getattr open read search write add_name)))
+(allow vendor_multios_thin block_device (dir (create getattr open read search write add_name)))
+(allow vendor_multios_thin dm_device (blk_file (create getattr)))
+; Stock vold follows mapper aliases to ueventd's canonical /dev/block/dm-N.
+; The shared directory's stock label also labels this fixed new symlink.
+(allow vendor_multios_thin block_device (lnk_file (getattr read)))
+; Keep the shared /dev/block/mapper directory's original block_device label
+; and existing init/ueventd/vold authority. Only our exact new node transitions.
+(allow vendor_multios_thin vendor_multios_runtime_file (dir (create getattr open read search write add_name mounton)))
+(allow vendor_multios_thin rootfs (dir (mounton)))
+(allow vendor_multios_thin vendor_multios_runtime_file (file (create getattr open read write lock)))
+(allow vendor_multios_thin vendor_multios_txn_file (dir (create getattr open read search write add_name remove_name)))
+(allow vendor_multios_thin vendor_multios_txn_file (file (create getattr open read write append lock rename unlink)))
+
+; Kernel DM ABI and existing mount-namespace audit/mknod need these caps.
+; A capability does not grant process ptrace, arbitrary block writes or mounts.
+(allow vendor_multios_thin self (capability (sys_admin sys_ptrace mknod)))
+(allow vendor_multios_thin domain (dir (getattr open read search)))
+(allow vendor_multios_thin domain (lnk_file (getattr read)))
+(allow vendor_multios_thin domain (file (getattr open read)))
+(allow vendor_multios_thin proc (dir (getattr open read search)))
+(allow vendor_multios_thin proc (lnk_file (getattr read)))
+(allow vendor_multios_thin proc (file (getattr open read)))
+(allow vendor_multios_thin proc_random (file (getattr open read)))
+; Actual OS4 nsfs inodes are unlabeled; stat(/proc/*/task/*/ns/mnt)
+; requires inode getattr. No open/read/write on arbitrary unlabeled files.
+(allow vendor_multios_thin unlabeled (file (getattr)))
+; fstatfs on the pinned nsfs identity handle checks the filesystem SID.
+; OS4 leaves that SID unlabeled; this grants metadata query only.
+(allow vendor_multios_thin unlabeled (filesystem (getattr)))
+; Preserve fixed-caller startup errors in the existing persistent kernel log.
+(allow vendor_multios_thin kmsg_device (chr_file (getattr open write)))
+
+; Read-only kernel block inventory: physical UFS, DM, and visible RAM/loop
+; objects must all be classified by the existing collector before activation.
+(typeattribute vendor_multios_inventory_sysfs)
+(typeattributeset vendor_multios_inventory_sysfs (sysfs sysfs_block sysfs_devices_block sysfs_memory sysfs_dm sysfs_loop sysfs_ublk sysfs_zram sysfs_zram_uevent))
+(allow vendor_multios_thin vendor_multios_inventory_sysfs (dir (getattr open read search)))
+(allow vendor_multios_thin vendor_multios_inventory_sysfs (lnk_file (getattr read)))
+(allow vendor_multios_thin vendor_multios_inventory_sysfs (file (getattr open read)))
+(genfscon sysfs "/module/dm_thin_pool/version" (u object_r vendor_multios_capacity_sysfs ((s0) (s0))))
+(allow vendor_multios_thin vendor_multios_capacity_sysfs (file (getattr open read)))
+
+; The stock whole-disk GPT label and three exact GPT partition aliases.
+; ueventd selects node labels through its mature best-match alias lookup.
+(typeattribute vendor_multios_cold_block)
+(typeattributeset vendor_multios_cold_block (vendor_gpt_block_device vendor_multios_thin_meta_device vendor_multios_pool_data_device vendor_multios_backup_device))
+(allow vendor_multios_thin vendor_multios_cold_block (blk_file (getattr open read ioctl)))
+(allowx vendor_multios_thin vendor_multios_cold_block (ioctl blk_file (0x125e 0x1268 0x1272)))
+; Query the existing APEX loop association. Never configure/clear/rebind loops.
+(allow vendor_multios_thin loop_device (blk_file (getattr open read ioctl)))
+(allowx vendor_multios_thin loop_device (ioctl blk_file (0x4c05)))
+; LOOP_GET_STATUS64 calls vfs_getattr on the bound regular APEX file.
+(allow vendor_multios_thin system_file (file (getattr)))
+(allow vendor_multios_thin dm_device (chr_file (getattr open read write ioctl)))
+(allowx vendor_multios_thin dm_device (ioctl chr_file (0xfd02 0xfd03 0xfd06 0xfd07 0xfd09 0xfd0b 0xfd0c)))
+
+; Existing short private Backup revoke only. Its vendor mount must provide
+; the dedicated fscontext/context; no original data/metadata label is writable.
+(allow vendor_multios_thin vendor_multios_backup_device (blk_file (write)))
+(allow vendor_multios_thin labeledfs (filesystem (relabelfrom)))
+(allow vendor_multios_thin vendor_multios_backup_fs (filesystem (mount unmount relabelto)))
+(allow vendor_multios_backup_file vendor_multios_backup_fs (filesystem (associate)))
+(allow vendor_multios_thin vendor_multios_backup_file (dir (create getattr open read search write add_name remove_name)))
+(allow vendor_multios_thin vendor_multios_backup_file (file (create getattr open read write lock unlink)))
+
+; Immutable tool/profile rules stay in their existing files. The read-only
+; observer gains no capabilities, raw node access, or runtime transaction FDs.
+(neverallow vendor_multios_thin domain (process (ptrace dyntransition setcurrent)))
+(neverallow vendor_multios_thin vendor_gpt_block_device (blk_file (write append create unlink)))
+(neverallow vendor_multios_thin vendor_multios_thin_meta_device (blk_file (write append create unlink)))
+(neverallow vendor_multios_thin vendor_multios_pool_data_device (blk_file (write append create unlink)))
+(neverallow vendor_multios_ready dev_type (blk_file (open read write create ioctl)))
+(neverallow vendor_multios_ready vendor_multios_runtime_file (file (open read write create)))
+(neverallow vendor_multios_ready vendor_multios_txn_file (file (open read write create)))
+(neverallow vendor_multios_thin vendor_multios_txn_file (file (execute entrypoint execute_no_trans)))
+(neverallow vendor_multios_thin vendor_multios_backup_file (file (execute entrypoint execute_no_trans)))
+(neverallowx vendor_multios_thin dm_device (ioctl chr_file (0xfd01 0xfd04 0xfd05 0xfd08 0xfd0a 0xfd0e)))

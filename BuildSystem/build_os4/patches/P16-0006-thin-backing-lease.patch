@@ -1,0 +1,836 @@
+--- a/drivers/md/dm-thin.c
++++ b/drivers/md/dm-thin.c
+@@ -12,6 +12,7 @@
+ 
+ #include <linux/device-mapper.h>
+ #include <linux/dm-thin-capacity.h>
++#include <linux/dm-thin-backing.h>
+ #include <linux/dm-io.h>
+ #include <linux/dm-kcopyd.h>
+ #include <linux/jiffies.h>
+@@ -249,6 +250,9 @@
+ 	bool suspended:1;
+ 	bool out_of_data_space:1;
+ 
++	struct mutex backing_mutex; /* API/snapshot lifetime serialization */
++	struct mutex backing_commit_lock; /* never commit uninserted allocations */
++	unsigned int backing_pins;
+ 	struct dm_bio_prison *prison;
+ 	struct dm_kcopyd_client *copier;
+ 
+@@ -356,6 +360,7 @@
+ 	struct bio_list deferred_bio_list;
+ 	struct bio_list retry_on_resume_list;
+ 	struct rb_root sort_bio_list; /* sorted list of deferred bios */
++	struct rb_root backing_chunks; /* pool worker owns mutations */
+ 
+ 	/*
+ 	 * Ensures the thin is not destroyed until the worker has finished
+@@ -828,6 +833,7 @@
+ 	 */
+ 	struct bio *bio;
+ 	bio_end_io_t *saved_bi_end_io;
++	void (*backing_fn)(struct dm_thin_new_mapping *m);
+ };
+ 
+ static void __complete_mapping_preparation(struct dm_thin_new_mapping *m)
+@@ -1243,7 +1249,10 @@
+ 	spin_unlock_irq(&pool->lock);
+ 
+ 	list_for_each_entry_safe(m, tmp, &maps, list)
+-		(*fn)(m);
++		if (m->backing_fn)
++			m->backing_fn(m);
++		else
++			(*fn)(m);
+ }
+ 
+ /*
+@@ -1287,6 +1296,7 @@
+ 	memset(m, 0, sizeof(struct dm_thin_new_mapping));
+ 	INIT_LIST_HEAD(&m->list);
+ 	m->bio = NULL;
++	m->backing_fn = NULL;
+ 
+ 	pool->next_mapping = NULL;
+ 
+@@ -1504,7 +1514,9 @@
+ 	if (get_pool_mode(pool) >= PM_OUT_OF_METADATA_SPACE)
+ 		return -EINVAL;
+ 
++	mutex_lock(&pool->backing_commit_lock);
+ 	r = dm_pool_commit_metadata(pool->pmd);
++	mutex_unlock(&pool->backing_commit_lock);
+ 	if (r)
+ 		metadata_operation_failed(pool, "dm_pool_commit_metadata", r);
+ 	else {
+@@ -1813,6 +1825,8 @@
+ 	bio_endio(bio);
+ }
+ 
++static bool backing_range_pinned(struct thin_c *tc, dm_block_t begin, dm_block_t end);
++
+ static void process_discard_bio(struct thin_c *tc, struct bio *bio)
+ {
+ 	dm_block_t begin, end;
+@@ -1820,6 +1834,11 @@
+ 	struct dm_bio_prison_cell *virt_cell;
+ 
+ 	get_bio_block_range(tc, bio, &begin, &end);
++	/* Discard is a hint. Never revoke an admitted writable range. */
++	if (backing_range_pinned(tc, begin, end)) {
++		bio_endio(bio);
++		return;
++	}
+ 	if (begin == end) {
+ 		/*
+ 		 * The discard covers less than a block.
+@@ -3072,6 +3091,9 @@
+ 	}
+ 
+ 	pool->next_mapping = NULL;
++	mutex_init(&pool->backing_mutex);
++	mutex_init(&pool->backing_commit_lock);
++	pool->backing_pins = 0;
+ 	r = mempool_init_slab_pool(&pool->mapping_pool, MAPPING_POOL_SIZE,
+ 				   _new_mapping_cache);
+ 	if (r) {
+@@ -3904,6 +3926,11 @@
+ 		return -EOPNOTSUPP;
+ 	}
+ 
++	mutex_lock(&pool->backing_mutex);
++	if (!strcasecmp(argv[0], "create_snap") && pool->backing_pins) {
++		r = -EBUSY;
++		goto backing_out;
++	}
+ 	if (!strcasecmp(argv[0], "create_thin"))
+ 		r = process_create_thin_mesg(argc, argv, pool);
+ 
+@@ -3927,7 +3954,8 @@
+ 
+ 	if (!r)
+ 		(void) commit(pool);
+-
++backing_out:
++	mutex_unlock(&pool->backing_mutex);
+ 	return r;
+ }
+ 
+@@ -4257,6 +4285,7 @@
+ 	bio_list_init(&tc->deferred_bio_list);
+ 	bio_list_init(&tc->retry_on_resume_list);
+ 	tc->sort_bio_list = RB_ROOT;
++	tc->backing_chunks = RB_ROOT;
+ 
+ 	if (argc == 3) {
+ 		if (!strcmp(argv[0], argv[2])) {
+@@ -4711,6 +4740,8 @@
+ }
+ EXPORT_SYMBOL_GPL(dm_thin_get_capacity);
+ 
++#include "dm-thin-backing.c"
++
+ static int __init dm_thin_init(void)
+ {
+ 	int r = -ENOMEM;
+--- a/drivers/md/dm-thin-metadata.c
++++ b/drivers/md/dm-thin-metadata.c
+@@ -1862,6 +1862,41 @@
+ 	return r;
+ }
+ 
++/* Only called by the serialized pool worker with commit exclusion held.
++ * Reserve the COMPLETE missing range in one root-lock critical section.
++ */
++int dm_pool_alloc_backing_blocks(struct dm_pool_metadata *pmd, unsigned int nr,
++				dm_block_t *blocks, bool *metadata_error)
++{
++	dm_block_t free;
++	unsigned int i = 0;
++	int r = -EINVAL;
++	/* Only the pre-allocation budget rejection is a clean failure.
++	 * A space-map error may already have modified transaction roots. */
++	*metadata_error = true;
++	pmd_write_lock(pmd);
++	if (pmd->fail_io)
++		goto out;
++	r = dm_sm_get_nr_free(pmd->data_sm, &free);
++	if (r)
++		goto out;
++	if (free < nr) {
++		r = -ENOSPC;
++		*metadata_error = false;
++		goto out;
++	}
++	for (; i < nr; i++) {
++		r = dm_sm_new_block(pmd->data_sm, &blocks[i]);
++		if (r)
++			break;
++	}
++	if (!r)
++		*metadata_error = false;
++out:
++	pmd_write_unlock(pmd);
++	return r;
++}
++
+ int dm_pool_commit_metadata(struct dm_pool_metadata *pmd)
+ {
+ 	int r = -EINVAL;
+--- a/drivers/md/dm-thin-metadata.h
++++ b/drivers/md/dm-thin-metadata.h
+@@ -161,6 +161,7 @@
+  * Obtain an unused block.
+  */
+ int dm_pool_alloc_data_block(struct dm_pool_metadata *pmd, dm_block_t *result);
++int dm_pool_alloc_backing_blocks(struct dm_pool_metadata *pmd, unsigned int nr, dm_block_t *blocks, bool *metadata_error);
+ 
+ /*
+  * Insert or remove block.
+--- /dev/null
++++ b/drivers/md/dm-thin-backing.c
+@@ -0,0 +1,605 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Included by dm-thin.c: deliberately reuses its prison, kcopyd, metadata
++ * transaction and all_io deferred set. No new block operation or DM message.
++ * Provisioning flow reference: Sarthak Kukreti's 2023 v7 dm-thin provision
++ * patch (20230518223326.18744-5-sarthakkukreti@chromium.org), not merged ABI.
++ */
++#define BACKING_MAX_CHUNKS 64
++#define BACKING_PRISON_TIMEOUT (5 * HZ)
++
++struct backing_chunk {
++	struct rb_node node;
++	dm_block_t virt, physical;
++	unsigned int refs;
++	bool created, keep;
++};
++
++struct dm_thin_backing_lease {
++	struct thin_c *tc;
++	struct mapped_device *md[CAPACITY_MAX_DEPTH];
++	struct dm_table *epoch[CAPACITY_MAX_DEPTH];
++	u32 events[CAPACITY_MAX_DEPTH];
++	unsigned int depth;
++	dm_block_t begin, end;
++	struct backing_operation *operation;
++};
++
++struct backing_operation {
++	struct work_struct work;
++	struct completion done;
++	struct dm_thin_backing_lease *lease;
++	struct dm_bio_prison_cell *cells[BACKING_MAX_CHUNKS];
++	struct backing_chunk *records[BACKING_MAX_CHUNKS];
++	dm_block_t physical[BACKING_MAX_CHUNKS];
++	bool owns_cell[BACKING_MAX_CHUNKS];
++	bool missing[BACKING_MAX_CHUNKS];
++	bool release, discard_new;
++	unsigned int nr;
++	int result;
++	struct dm_thin_new_mapping barrier;
++};
++
++struct backing_zero {
++	struct completion done;
++	int error;
++};
++
++static struct backing_chunk *backing_find(struct thin_c *tc, dm_block_t virt)
++{
++	struct rb_node *node = tc->backing_chunks.rb_node;
++	while (node) {
++		struct backing_chunk *c = rb_entry(node, struct backing_chunk, node);
++		if (virt < c->virt)
++			node = node->rb_left;
++		else if (virt > c->virt)
++			node = node->rb_right;
++		else
++			return c;
++	}
++	return NULL;
++}
++
++static void backing_link(struct thin_c *tc, struct backing_chunk *c)
++{
++	struct rb_node **node = &tc->backing_chunks.rb_node, *parent = NULL;
++	while (*node) {
++		struct backing_chunk *old = rb_entry(*node, struct backing_chunk, node);
++		parent = *node;
++		node = c->virt < old->virt ? &(*node)->rb_left : &(*node)->rb_right;
++	}
++	rb_link_node(&c->node, parent, node);
++	rb_insert_color(&c->node, &tc->backing_chunks);
++}
++
++static bool backing_range_pinned(struct thin_c *tc, dm_block_t begin, dm_block_t end)
++{
++	struct rb_node *node;
++	for (node = rb_first(&tc->backing_chunks); node; node = rb_next(node)) {
++		struct backing_chunk *c = rb_entry(node, struct backing_chunk, node);
++		if (c->virt >= end)
++			break;
++		if (c->virt >= begin && c->refs)
++			return true;
++	}
++	return false;
++}
++
++static void backing_binding_put(struct dm_thin_backing_lease *lease)
++{
++	unsigned int i;
++	if (lease->tc)
++		thin_put(lease->tc);
++	for (i = 0; i < lease->depth; i++)
++		dm_put(lease->md[i]);
++	kfree(lease);
++}
++
++static bool backing_pool_suspended(struct pool *pool)
++{
++	bool suspended;
++	spin_lock_irq(&pool->lock);
++	suspended = pool->suspended;
++	spin_unlock_irq(&pool->lock);
++	return suspended;
++}
++
++static int backing_resolve(dev_t dev, struct dm_thin_backing_lease *lease)
++{
++	struct mapped_device *md;
++	struct dm_table *table;
++	struct dm_target *ti;
++	struct capacity_child child = {};
++	unsigned int i;
++	int srcu, r = -EOPNOTSUPP;
++	if (lease->depth == CAPACITY_MAX_DEPTH)
++		return -ELOOP;
++	md = dm_get_md(dev);
++	if (!md)
++		return -ENODEV;
++	for (i = 0; i < lease->depth; i++)
++		if (lease->md[i] == md) {
++			dm_put(md);
++			return -ELOOP;
++		}
++	table = dm_get_live_table(md, &srcu);
++	lease->md[lease->depth] = md;
++	lease->events[lease->depth] = dm_get_event_nr(md);
++	lease->epoch[lease->depth++] = table;
++	if (!table || table->num_targets != 1 || dm_suspended_md(md) ||
++	    dm_suspended_internally_md(md))
++		goto out;
++	ti = dm_table_get_target(table, 0);
++	if (ti->begin || ti->len != bdev_nr_sectors(md->disk->part0))
++		goto out;
++	if (ti->type == &thin_target) {
++		struct thin_c *tc = ti->private;
++		if (tc->origin_dev || backing_pool_suspended(tc->pool) ||
++		    get_pool_mode(tc->pool) != PM_WRITE)
++			goto out;
++		thin_get(tc);
++		lease->tc = tc;
++		r = 0;
++		goto out;
++	}
++	if ((strcmp(ti->type->name, "default-key") && strcmp(ti->type->name, "linear")) ||
++	    !ti->type->iterate_devices)
++		goto out;
++	r = ti->type->iterate_devices(ti, capacity_child_device, &child);
++	if (r || !child.bdev || child.count != 1 || child.invalid ||
++	    child.len != bdev_nr_sectors(child.bdev)) {
++		r = -EOPNOTSUPP;
++		goto out;
++	}
++	r = backing_resolve(child.bdev->bd_dev, lease);
++out:
++	dm_put_live_table(md, srcu);
++	return r;
++}
++
++static bool backing_binding_valid(struct dm_thin_backing_lease *lease)
++{
++	unsigned int i;
++	if (backing_pool_suspended(lease->tc->pool) || get_pool_mode(lease->tc->pool) != PM_WRITE)
++		return false;
++	for (i = 0; i < lease->depth; i++) {
++		int srcu;
++		struct dm_table *table = dm_get_live_table(lease->md[i], &srcu);
++		bool valid = table == lease->epoch[i] && !dm_suspended_md(lease->md[i]) &&
++			     !dm_suspended_internally_md(lease->md[i]) &&
++			     dm_get_event_nr(lease->md[i]) == lease->events[i];
++		dm_put_live_table(lease->md[i], srcu);
++		if (!valid)
++			return false;
++	}
++	return true;
++}
++
++static void backing_unlock_cells(struct backing_operation *op)
++{
++	struct thin_c *tc = op->lease->tc;
++	struct bio_list bios;
++	struct bio *bio;
++	unsigned int i;
++	bio_list_init(&bios);
++	for (i = 0; i < op->nr; i++) {
++		if (!op->owns_cell[i])
++			continue;
++		dm_cell_release_no_holder(tc->pool->prison, op->cells[i], &bios);
++		op->owns_cell[i] = false;
++	}
++	while ((bio = bio_list_pop(&bios)))
++		thin_defer_bio(tc, bio);
++}
++
++static int backing_lock_cells(struct backing_operation *op)
++{
++	struct thin_c *tc = op->lease->tc;
++	unsigned int i;
++	for (i = 0; i < op->nr; i++) {
++		struct dm_cell_key key;
++		struct dm_bio_prison_cell *got;
++		build_virtual_key(tc->td, op->lease->begin + i, &key);
++		if (dm_get_cell(tc->pool->prison, &key, op->cells[i], &got)) {
++			backing_unlock_cells(op);
++			return -EAGAIN;
++		}
++		op->owns_cell[i] = true;
++	}
++	return 0;
++}
++
++/* kcopyd invokes completion from its own workqueue, not pool->wq. Thus the
++ * ordered pool worker may wait here WITHOUT any root/prison spinlock held.
++ * Commit exclusion spans allocation, zero and insertion, so a concurrent
++ * status/message cannot commit an unreachable physical allocation.
++ */
++static void backing_zero_done(int read_err, unsigned long write_err, void *context)
++{
++	struct backing_zero *zero = context;
++	zero->error = read_err || write_err ? -EIO : 0;
++	complete(&zero->done);
++}
++
++static int backing_zero_block(struct thin_c *tc, dm_block_t physical)
++{
++	struct backing_zero zero;
++	struct dm_io_region to = {
++		.bdev = tc->pool_dev->bdev,
++		.sector = physical * tc->pool->sectors_per_block,
++		.count = tc->pool->sectors_per_block,
++	};
++	init_completion(&zero.done);
++	zero.error = 0;
++	dm_kcopyd_zero(tc->pool->copier, 1, &to, 0, backing_zero_done, &zero);
++	wait_for_completion(&zero.done);
++	return zero.error;
++}
++
++static void backing_prepare_worker(struct work_struct *work)
++{
++	struct backing_operation *op = container_of(work, struct backing_operation, work);
++	struct dm_thin_backing_lease *lease = op->lease;
++	struct thin_c *tc = lease->tc;
++	struct pool *pool = tc->pool;
++	dm_block_t allocated[BACKING_MAX_CHUNKS];
++	unsigned int i, missing = 0, inserted = 0;
++	int r, cleanup = 0;
++	bool abort = false, metadata_error = false;
++	if (!backing_binding_valid(lease)) {
++		r = -ESTALE;
++		goto done;
++	}
++	r = backing_lock_cells(op);
++	if (r)
++		goto done;
++	for (i = 0; i < op->nr; i++) {
++		struct dm_thin_lookup_result lookup;
++		r = dm_thin_find_block(tc->td, lease->begin + i, true, &lookup);
++		if (!r) {
++			if (lookup.shared) {
++				r = -EOPNOTSUPP;
++				goto unlock;
++			}
++			op->physical[i] = lookup.block;
++		} else if (r == -ENODATA) {
++			op->missing[i] = true;
++			missing++;
++		} else
++			goto unlock;
++	}
++	r = ensure_metadata_space_for_mapping(pool);
++	if (r)
++		goto unlock;
++	mutex_lock(&pool->backing_commit_lock);
++	r = dm_pool_alloc_backing_blocks(pool->pmd, missing, allocated, &metadata_error);
++	if (r) {
++		if (metadata_error) {
++			metadata_operation_failed(pool, "backing_allocate", r);
++			abort = true;
++		}
++		goto transaction_out;
++	}
++	for (i = 0; i < op->nr; i++) {
++		if (!op->missing[i])
++			continue;
++		op->physical[i] = allocated[inserted];
++		r = backing_zero_block(tc, allocated[inserted]);
++		if (r)
++			break;
++		r = dm_thin_insert_block(tc->td, lease->begin + i, allocated[inserted]);
++		if (r) {
++			/* Abort restores the pre-operation transaction roots. No
++			 * allocation from this batch has been allowed to commit. */
++			metadata_operation_failed(pool, "backing_insert", r);
++			abort = true;
++			break;
++		}
++		inserted++;
++	}
++	if (!abort) {
++		/* Keep successfully initialized, reachable partial mappings on
++		 * failure. Drop ONLY the still-unmapped allocations. */
++		while (inserted < missing) {
++			int e = dm_pool_dec_data_range(pool->pmd, allocated[inserted],
++						 allocated[inserted] + 1);
++			if (e)
++				cleanup = e;
++			inserted++;
++		}
++		if (cleanup) {
++			metadata_operation_failed(pool, "backing_undo_allocation", cleanup);
++			r = cleanup;
++		}
++	}
++transaction_out:
++	mutex_unlock(&pool->backing_commit_lock);
++	if (!abort && !cleanup) {
++		int e = commit(pool);
++		if (e)
++			r = e;
++	}
++	if (r)
++		goto unlock;
++	if (!backing_binding_valid(lease)) {
++		r = -ESTALE;
++		goto unlock;
++	}
++	/* All potentially failing work is over. Publish one complete pin set. */
++	for (i = 0; i < op->nr; i++) {
++		struct backing_chunk *c = backing_find(tc, lease->begin + i);
++		if (!c) {
++			c = op->records[i];
++			op->records[i] = NULL;
++			c->virt = lease->begin + i;
++			c->physical = op->physical[i];
++			c->created = op->missing[i];
++			backing_link(tc, c);
++		}
++		c->refs++;
++		pool->backing_pins++;
++	}
++unlock:
++	backing_unlock_cells(op);
++done:
++	op->result = r;
++	complete(&op->done);
++}
++
++static void backing_release_ready(struct dm_thin_new_mapping *barrier)
++{
++	struct backing_operation *op = container_of(barrier, struct backing_operation, barrier);
++	struct dm_thin_backing_lease *lease = op->lease;
++	struct thin_c *tc = lease->tc;
++	struct pool *pool = tc->pool;
++	unsigned int i;
++	int r = 0;
++	for (i = 0; i < op->nr; i++) {
++		struct backing_chunk *c = backing_find(tc, lease->begin + i);
++		if (WARN_ON_ONCE(!c || !c->refs)) {
++			r = -EINVAL;
++			continue;
++		}
++		if (!op->discard_new)
++			c->keep = true;
++		if (c->refs == 1 && c->created && !c->keep && !r) {
++			struct dm_thin_lookup_result lookup;
++			r = dm_thin_find_block(tc->td, c->virt, true, &lookup);
++			if (!r && (lookup.shared || lookup.block != c->physical))
++				r = -ESTALE;
++			if (!r)
++				r = ensure_metadata_space_for_mapping(pool);
++			if (!r)
++				r = dm_thin_remove_range(tc->td, c->virt, c->virt + 1);
++		}
++		c->refs--;
++		pool->backing_pins--;
++		if (!c->refs) {
++			rb_erase(&c->node, &tc->backing_chunks);
++			kfree(c);
++		}
++	}
++	if (!r)
++		r = commit(pool);
++	else if (r != -ESTALE && r != -EINVAL)
++		metadata_operation_failed(pool, "backing_release", r);
++	backing_unlock_cells(op);
++	list_del_init(&barrier->list);
++	op->result = r;
++	complete(&op->done);
++}
++
++static void backing_release_worker(struct work_struct *work)
++{
++	struct backing_operation *op = container_of(work, struct backing_operation, work);
++	struct pool *pool = op->lease->tc->pool;
++	op->result = backing_lock_cells(op);
++	if (op->result) {
++		complete(&op->done);
++		return;
++	}
++	INIT_LIST_HEAD(&op->barrier.list);
++	op->barrier.tc = op->lease->tc;
++	op->barrier.backing_fn = backing_release_ready;
++	if (!dm_deferred_set_add_work(pool->all_io_ds, &op->barrier.list))
++		backing_release_ready(&op->barrier);
++}
++
++static void backing_forget_worker(struct work_struct *work)
++{
++	struct backing_operation *op = container_of(work, struct backing_operation, work);
++	struct thin_c *tc = op->lease->tc;
++	unsigned int i;
++	/* Timeout downgrade: KEEP every mapping and drop lifetime pins. This
++	 * requires no prison/I/O drain because no address is unmapped. */
++	for (i = 0; i < op->nr; i++) {
++		struct backing_chunk *c = backing_find(tc, op->lease->begin + i);
++		if (WARN_ON_ONCE(!c || !c->refs))
++			continue;
++		c->keep = true;
++		c->refs--;
++		tc->pool->backing_pins--;
++		if (!c->refs) {
++			rb_erase(&c->node, &tc->backing_chunks);
++			kfree(c);
++		}
++	}
++	op->result = -ETIMEDOUT;
++	complete(&op->done);
++}
++
++static struct backing_operation *backing_operation_alloc(struct dm_thin_backing_lease *lease)
++{
++	struct backing_operation *op = kzalloc(sizeof(*op), GFP_NOIO);
++	unsigned int i;
++	if (!op)
++		return NULL;
++	op->lease = lease;
++	op->nr = lease->end - lease->begin;
++	init_completion(&op->done);
++	for (i = 0; i < op->nr; i++)
++		op->cells[i] = dm_bio_prison_alloc_cell(lease->tc->pool->prison, GFP_NOIO);
++	return op;
++}
++
++static void backing_operation_free(struct backing_operation *op)
++{
++	unsigned int i;
++	for (i = 0; i < op->nr; i++) {
++		dm_bio_prison_free_cell(op->lease->tc->pool->prison, op->cells[i]);
++		kfree(op->records[i]);
++	}
++	kfree(op);
++}
++
++static void backing_run(struct backing_operation *op, work_func_t worker)
++{
++	unsigned long deadline = jiffies + BACKING_PRISON_TIMEOUT;
++	do {
++		reinit_completion(&op->done);
++		INIT_WORK(&op->work, worker);
++		queue_work(op->lease->tc->pool->wq, &op->work);
++		wait_for_completion(&op->done);
++		flush_work(&op->work);
++		/* A busy prison cell can require existing pool worker work.
++		 * Retry from the EXTERNAL caller, never block the pool worker. */
++		if (op->result == -EAGAIN && time_after_eq(jiffies, deadline)) {
++			op->result = -ETIMEDOUT;
++			if (op->release) {
++				reinit_completion(&op->done);
++				INIT_WORK(&op->work, backing_forget_worker);
++				queue_work(op->lease->tc->pool->wq, &op->work);
++				wait_for_completion(&op->done);
++				flush_work(&op->work);
++			}
++			break;
++		}
++		if (op->result == -EAGAIN)
++			schedule_timeout_uninterruptible(1);
++	} while (op->result == -EAGAIN);
++}
++
++int dm_thin_backing_prepare_pin(dev_t top, sector_t start, sector_t nr,
++			       struct dm_thin_backing_lease **out)
++{
++	struct dm_thin_backing_lease *lease;
++	struct backing_operation *op;
++	struct pool *pool;
++	unsigned int i;
++	u64 end;
++	int r;
++	if (!out)
++		return -EINVAL;
++	*out = NULL;
++	if (!nr || check_add_overflow((u64)start, (u64)nr, &end))
++		return -EINVAL;
++	lease = kzalloc(sizeof(*lease), GFP_NOIO);
++	if (!lease)
++		return -ENOMEM;
++	r = backing_resolve(top, lease);
++	if (r)
++		goto put;
++	pool = lease->tc->pool;
++	if (end > bdev_nr_sectors(lease->md[0]->disk->part0)) {
++		r = -ERANGE;
++		goto put;
++	}
++	lease->begin = div64_u64(start, pool->sectors_per_block);
++	lease->end = div64_u64(end - 1, pool->sectors_per_block) + 1;
++	if (lease->end - lease->begin > BACKING_MAX_CHUNKS) {
++		r = -E2BIG;
++		goto put;
++	}
++	op = backing_operation_alloc(lease);
++	if (!op) {
++		r = -ENOMEM;
++		goto put;
++	}
++	for (i = 0; i < op->nr; i++) {
++		op->records[i] = kzalloc(sizeof(struct backing_chunk), GFP_NOIO);
++		if (!op->records[i]) {
++			r = -ENOMEM;
++			goto free_op;
++		}
++	}
++	mutex_lock(&pool->backing_mutex);
++	backing_run(op, backing_prepare_worker);
++	mutex_unlock(&pool->backing_mutex);
++	r = op->result;
++	if (!r) {
++		lease->operation = op;
++		*out = lease;
++		return 0;
++	}
++free_op:
++	backing_operation_free(op);
++put:
++	if (r)
++		backing_binding_put(lease);
++	return r;
++}
++EXPORT_SYMBOL_GPL(dm_thin_backing_prepare_pin);
++
++int dm_thin_backing_query(struct dm_thin_backing_lease *lease,
++			 struct dm_thin_backing_stats *out)
++{
++	struct pool *pool;
++	dm_block_t b;
++	int r = 0;
++	if (!lease || !out)
++		return -EINVAL;
++	memset(out, 0, sizeof(*out));
++	pool = lease->tc->pool;
++	mutex_lock(&pool->backing_mutex);
++	if (!backing_binding_valid(lease)) {
++		r = -ESTALE;
++		goto unlock;
++	}
++	/* API mutex excludes record mutation; discard only reads records. */
++	out->begin = lease->begin;
++	out->end = lease->end;
++	out->thin_id = lease->tc->dev_id;
++	out->chunk_sectors = pool->sectors_per_block;
++	for (b = lease->begin; b < lease->end; b++) {
++		struct backing_chunk *c = backing_find(lease->tc, b);
++		struct dm_thin_lookup_result lookup;
++		if (!c || !c->refs) {
++			r = -ESTALE;
++			break;
++		}
++		r = dm_thin_find_block(lease->tc->td, b, true, &lookup);
++		if (r || lookup.shared || lookup.block != c->physical) {
++			r = r ?: -ESTALE;
++			break;
++		}
++		out->mapped++;
++		out->pinned++;
++		out->created += c->created;
++	}
++unlock:
++	mutex_unlock(&pool->backing_mutex);
++	return r;
++}
++EXPORT_SYMBOL_GPL(dm_thin_backing_query);
++
++int dm_thin_backing_release(struct dm_thin_backing_lease *lease, bool discard_new)
++{
++	struct backing_operation *op;
++	struct pool *pool;
++	int r;
++	if (!lease)
++		return -EINVAL;
++	/* Prepare preallocated the release operation and prison cells: release
++	 * has no allocation failure that could strand lifetime refs/pins. */
++	op = lease->operation;
++	op->release = true;
++	op->discard_new = discard_new;
++	pool = lease->tc->pool;
++	mutex_lock(&pool->backing_mutex);
++	backing_run(op, backing_release_worker);
++	mutex_unlock(&pool->backing_mutex);
++	r = op->result;
++	backing_operation_free(op);
++	backing_binding_put(lease);
++	return r;
++}
++EXPORT_SYMBOL_GPL(dm_thin_backing_release);
+--- /dev/null
++++ b/include/linux/dm-thin-backing.h
+@@ -0,0 +1,35 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_DM_THIN_BACKING_H
++#define _LINUX_DM_THIN_BACKING_H
++#include <linux/types.h>
++#include <linux/blk_types.h>
++
++struct dm_thin_backing_lease;
++struct dm_thin_backing_stats {
++	u64 begin, end, mapped, pinned, created;
++	u32 thin_id, chunk_sectors;
++};
++/* Bounded range, at most 64 chunks after outward alignment. Caller holds its
++ * device/configuration exclusion and calls outside filesystem allocation locks.
++ * Only exact zero-offset default-key/linear wrappers and exclusive thin maps.
++ * Success is durable initialization plus a discard pin, not write admission.
++ * Suspend preserves pins and rejects new prepare/query. A table replacement
++ * invalidates write authority; release still addresses the original thin.
++ * Raw lower-device zero initialization does NOT promise plaintext zero reads
++ * through default-key: only filesystem-invalid ranges may be newly prepared.
++ * Prepare may leave initialized reachable mappings on failure, but no lease.
++ * The 5s bound applies to prison contention, not completion of issued I/O.
++ * Release contention timeout downgrades to KEEP and consumes all pins.
++ * No live-table SRCU lock is retained by a lease. Caller serializes operations
++ * on one lease. release ALWAYS consumes it, including cleanup failure.
++ */
++int dm_thin_backing_prepare_pin(dev_t top, sector_t start, sector_t nr,
++			       struct dm_thin_backing_lease **out);
++int dm_thin_backing_query(struct dm_thin_backing_lease *lease,
++			 struct dm_thin_backing_stats *out);
++/* discard_new removes only mappings created by this API, only on last pin,
++ * and only if EVERY holder released FREE. KEEP by any holder wins. This is
++ * deliberately not an authorization to discard pre-existing filesystem data.
++ */
++int dm_thin_backing_release(struct dm_thin_backing_lease *lease, bool discard_new);
++#endif

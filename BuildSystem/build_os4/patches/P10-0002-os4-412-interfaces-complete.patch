@@ -1,0 +1,132 @@
+diff --git a/drivers/android/vendor_hooks.c b/drivers/android/vendor_hooks.c
+index e76759c73..c76ac7c04 100644
+--- a/drivers/android/vendor_hooks.c
++++ b/drivers/android/vendor_hooks.c
+@@ -724,3 +724,8 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_sync_rcu_wait_start);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_sync_rcu_wait_end);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_rcu_boost_start);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_rcu_boost_end);
++
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_filemap_get_folio_end);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_remove_mapping);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_remove_mapping_failed);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_put_super);
+diff --git a/fs/super.c b/fs/super.c
+index 7cca243b1..2d8303d32 100644
+--- a/fs/super.c
++++ b/fs/super.c
+@@ -40,6 +40,8 @@
+ #include <uapi/linux/mount.h>
+ #include "internal.h"
+ 
++#include <trace/hooks/fs.h>
++
+ static int thaw_super_locked(struct super_block *sb, enum freeze_holder who);
+ 
+ static LIST_HEAD(super_blocks);
+@@ -692,6 +694,7 @@ void generic_shutdown_super(struct super_block *sb)
+ 			sb->s_dio_done_wq = NULL;
+ 		}
+ 
++		trace_android_vh_put_super(sb);
+ 		if (sop->put_super)
+ 			sop->put_super(sb);
+ 
+diff --git a/include/trace/hooks/fs.h b/include/trace/hooks/fs.h
+index d5fcb5357..0efc1e95e 100644
+--- a/include/trace/hooks/fs.h
++++ b/include/trace/hooks/fs.h
+@@ -35,6 +35,9 @@ DECLARE_HOOK(android_vh_ep_create_wakeup_source,
+ DECLARE_HOOK(android_vh_timerfd_create,
+ 	TP_PROTO(char *name, int len),
+ 	TP_ARGS(name, len));
++DECLARE_HOOK(android_vh_put_super,
++	TP_PROTO(struct super_block *sb),
++	TP_ARGS(sb));
+ #endif /* _TRACE_HOOK_FS_H */
+ 
+ /* This part must be outside protection */
+diff --git a/include/trace/hooks/mm.h b/include/trace/hooks/mm.h
+index eba86d670..0f2a1faa2 100644
+--- a/include/trace/hooks/mm.h
++++ b/include/trace/hooks/mm.h
+@@ -705,6 +705,9 @@ DECLARE_HOOK(android_vh_page_cache_ra_order_bypass,
+ 		 int new_order, gfp_t *gfp, bool *bypass),
+ 	TP_ARGS(ractl, ra, new_order, gfp, bypass));
+ 
++DECLARE_HOOK(android_vh_filemap_get_folio_end,
++	TP_PROTO(struct address_space *mapping, struct folio *folio),
++	TP_ARGS(mapping, folio));
+ #endif /* _TRACE_HOOK_MM_H */
+ 
+ /* This part must be outside protection */
+diff --git a/include/trace/hooks/vmscan.h b/include/trace/hooks/vmscan.h
+index 8bba24542..85e9a5f50 100644
+--- a/include/trace/hooks/vmscan.h
++++ b/include/trace/hooks/vmscan.h
+@@ -144,6 +144,12 @@ DECLARE_HOOK(android_vh_mm_customize_pgdat_balanced,
+ DECLARE_HOOK(android_vh_mm_customize_file_is_tiny,
+ 	TP_PROTO(unsigned int may_swap, int order, int highest_zoneidx, bool *file_is_tiny),
+ 	TP_ARGS(may_swap, order, highest_zoneidx, file_is_tiny));
++DECLARE_HOOK(android_vh_remove_mapping,
++	TP_PROTO(struct address_space *mapping, struct folio *folio, bool reclaimed),
++	TP_ARGS(mapping, folio, reclaimed));
++DECLARE_HOOK(android_vh_remove_mapping_failed,
++	TP_PROTO(struct address_space *mapping, struct folio *folio, bool reclaimed),
++	TP_ARGS(mapping, folio, reclaimed));
+ #endif /* _TRACE_HOOK_VMSCAN_H */
+ /* This part must be outside protection */
+ #include <trace/define_trace.h>
+diff --git a/mm/filemap.c b/mm/filemap.c
+index 80b072e5b..3f16c4889 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -2057,6 +2057,7 @@ struct folio *__filemap_get_folio(struct address_space *mapping, pgoff_t index,
+ 
+ 	if (!folio)
+ 		return ERR_PTR(-ENOENT);
++	trace_android_vh_filemap_get_folio_end(mapping, folio);
+ 	return folio;
+ }
+ EXPORT_SYMBOL(__filemap_get_folio);
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 0cdbca125..69d6dee39 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -1699,7 +1699,7 @@ inline void post_alloc_hook(struct page *page, unsigned int order,
+ 	page_table_check_alloc(page, order);
+ }
+ 
+-static void prep_new_page(struct page *page, unsigned int order, gfp_t gfp_flags,
++void prep_new_page(struct page *page, unsigned int order, gfp_t gfp_flags,
+ 							unsigned int alloc_flags)
+ {
+ 	post_alloc_hook(page, order, gfp_flags);
+@@ -1719,6 +1719,7 @@ static void prep_new_page(struct page *page, unsigned int order, gfp_t gfp_flags
+ 		clear_page_pfmemalloc(page);
+ 	trace_android_vh_test_clear_look_around_ref(page);
+ }
++EXPORT_SYMBOL_GPL(prep_new_page);
+ 
+ #ifdef CONFIG_TRANSPARENT_HUGEPAGE
+ void prep_new_hpage(struct page *page, gfp_t gfp_flags, unsigned int alloc_flags)
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 5ecb4f122..2c2cbad99 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -1429,6 +1429,7 @@ static int __remove_mapping(struct address_space *mapping, struct folio *folio,
+ 	BUG_ON(!folio_test_locked(folio));
+ 	BUG_ON(mapping != folio_mapping(folio));
+ 
++	trace_android_vh_remove_mapping(mapping, folio, reclaimed);
+ 	if (!folio_test_swapcache(folio))
+ 		spin_lock(&mapping->host->i_lock);
+ 	xa_lock_irq(&mapping->i_pages);
+@@ -1521,6 +1522,7 @@ static int __remove_mapping(struct address_space *mapping, struct folio *folio,
+ 	xa_unlock_irq(&mapping->i_pages);
+ 	if (!folio_test_swapcache(folio))
+ 		spin_unlock(&mapping->host->i_lock);
++	trace_android_vh_remove_mapping_failed(mapping, folio, reclaimed);
+ 	return 0;
+ }
+ 

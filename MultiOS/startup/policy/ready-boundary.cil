@@ -1,0 +1,43 @@
+; Offline integration proposal. Not installed by any Android.bp target.
+; Ready ownership only: this is NOT the full UFS/DM/capacity service policy.
+(type vendor_multios_thin)
+(type vendor_multios_ready)
+(typeattributeset domain (vendor_multios_thin vendor_multios_ready))
+(roletype r vendor_multios_thin)
+(roletype r vendor_multios_ready)
+
+(type vendor_multios_thin_exec)
+(type vendor_multios_ready_exec)
+(type vendor_multios_config_file)
+(typeattributeset file_type (vendor_multios_thin_exec vendor_multios_ready_exec vendor_multios_config_file))
+(typeattributeset exec_type (vendor_multios_thin_exec vendor_multios_ready_exec))
+(typeattributeset vendor_file_type (vendor_multios_thin_exec vendor_multios_ready_exec vendor_multios_config_file))
+
+(type vendor_multios_ready_prop)
+(typeattributeset property_type (vendor_multios_ready_prop))
+(typeattributeset vendor_property_type (vendor_multios_ready_prop))
+(typeattributeset vendor_internal_property_type (vendor_multios_ready_prop))
+
+; Expand the existing upstream set_prop/get_prop permissions, not a new IPC.
+(allow vendor_multios_thin property_socket (sock_file (write)))
+(allow vendor_multios_thin init (unix_stream_socket (connectto)))
+(allow vendor_multios_thin vendor_multios_ready_prop (property_service (set)))
+(allow vendor_multios_thin vendor_multios_ready_prop (file (getattr open read map)))
+(allow vendor_multios_ready vendor_multios_ready_prop (file (getattr open read map)))
+(allow vendor_multios_thin vendor_multios_config_file (file (getattr open read map)))
+
+; init is the existing property-service owner and already has platform-wide
+; property authority. Keep it, forbid every other current or future domain.
+(typeattribute vendor_multios_ready_nonwriters)
+(typeattributeset vendor_multios_ready_nonwriters (and domain (not (init vendor_multios_thin))))
+(neverallow vendor_multios_ready_nonwriters vendor_multios_ready_prop (property_service (set)))
+
+; Even the allowed client must use the service, never writable property mmap.
+(typeattribute vendor_multios_ready_nonowners)
+(typeattributeset vendor_multios_ready_nonowners (and domain (not init)))
+(neverallow vendor_multios_ready_nonowners vendor_multios_ready_prop (file (write append create setattr unlink link rename relabelfrom relabelto)))
+(neverallow domain vendor_multios_config_file (file (write append create unlink link rename)))
+
+; The observer never gains a storage writer/control role.
+(neverallow vendor_multios_ready file_type (blk_file (write append create setattr relabelfrom relabelto unlink link rename)))
+(neverallow vendor_multios_ready dm_device (chr_file (open read write ioctl)))

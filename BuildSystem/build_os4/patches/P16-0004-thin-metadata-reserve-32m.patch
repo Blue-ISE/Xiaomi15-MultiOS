@@ -1,0 +1,19 @@
+--- a/drivers/md/dm-thin-metadata.c
++++ b/drivers/md/dm-thin-metadata.c
+@@ -940,7 +940,7 @@
+ {
+ 	int r;
+ 	dm_block_t total;
+-	dm_block_t max_blocks = 4096; /* 16M */
++	dm_block_t max_blocks = 8192; /* 32M: full 440GiB single-A at 1MiB chunks */
+ 
+ 	r = dm_sm_get_nr_blocks(pmd->metadata_sm, &total);
+ 	if (r) {
+--- a/drivers/md/dm-thin.c
++++ b/drivers/md/dm-thin.c
+@@ -4527,4 +4527,4 @@
+ MODULE_DESCRIPTION(DM_NAME " thin provisioning target");
+ MODULE_AUTHOR("Joe Thornber <dm-devel@redhat.com>");
+ MODULE_LICENSE("GPL");
+-MODULE_VERSION("1.24.0-multios-cp2");
++MODULE_VERSION("1.24.0-multios-cp3");

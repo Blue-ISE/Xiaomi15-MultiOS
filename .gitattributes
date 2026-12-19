@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.patch text eol=lf -whitespace
+*.sh text eol=lf
+MultiOS/slot_manager/ksu/third_party/** -whitespace
+LICENSE* -whitespace
+LICENSES/** -whitespace
+MultiOS/slot_manager/ksu/webroot/kernelsu.js -whitespace

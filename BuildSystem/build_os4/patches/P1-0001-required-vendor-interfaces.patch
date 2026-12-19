@@ -1,0 +1,566 @@
+diff --git a/drivers/android/vendor_hooks.c b/drivers/android/vendor_hooks.c
+index f05c58a02..e76759c73 100644
+--- a/drivers/android/vendor_hooks.c
++++ b/drivers/android/vendor_hooks.c
+@@ -74,6 +74,7 @@
+ #include <trace/hooks/sd.h>
+ #include <trace/hooks/user.h>
+ #include <trace/hooks/fuse.h>
++#include <trace/hooks/rcu.h>
+ #include <trace/hooks/psi.h>
+ #include <trace/hooks/blk.h>
+ #include <trace/hooks/suspend.h>
+@@ -704,3 +705,22 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_pcp_alloc_factor_adjust);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_fas_gpu_qos_update_tracer);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_loop_skip_queue_work);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_gup_longterm_locked);
++
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_cma_alloc_bypass);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_cma_alloc_end);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_cma_alloc_lat_end);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_cma_alloc_lat_start);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_cma_release_bypass);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_compact_bypass);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_direct_reclaim_end);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_direct_reclaim_start);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_page_cache_ra_order_bypass);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_dma_heap_buffer_alloc_lat_start);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_dma_heap_buffer_alloc_lat_end);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_fuse_request_end_ext);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_fuse_request_fetch);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_percpu_rwsem_init);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_sync_rcu_wait_start);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_sync_rcu_wait_end);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_rcu_boost_start);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_rcu_boost_end);
+diff --git a/drivers/dma-buf/dma-heap.c b/drivers/dma-buf/dma-heap.c
+index be74ed402..85022744a 100644
+--- a/drivers/dma-buf/dma-heap.c
++++ b/drivers/dma-buf/dma-heap.c
+@@ -83,6 +83,7 @@ struct dma_buf *dma_heap_buffer_alloc(struct dma_heap *heap, size_t len,
+ 				      u64 heap_flags)
+ {
+ 	struct dma_buf *dma_buf;
++	u64 stime = 0;
+ 
+ 	if (fd_flags & ~DMA_HEAP_VALID_FD_FLAGS)
+ 		return ERR_PTR(-EINVAL);
+@@ -99,7 +100,9 @@ struct dma_buf *dma_heap_buffer_alloc(struct dma_heap *heap, size_t len,
+ 
+ 	trace_android_vh_dma_heap_buffer_alloc_start(heap->name, len,
+ 			fd_flags, heap_flags);
++	trace_android_vh_dma_heap_buffer_alloc_lat_start(&stime);
+ 	dma_buf = heap->ops->allocate(heap, len, fd_flags, heap_flags);
++	trace_android_vh_dma_heap_buffer_alloc_lat_end(stime, len, dma_buf);
+ 	trace_android_vh_dma_heap_buffer_alloc_end(heap->name, len);
+ 
+ 	return dma_buf;
+diff --git a/fs/fuse/dev.c b/fs/fuse/dev.c
+index d0bf4bc63..3d9c94e33 100644
+--- a/fs/fuse/dev.c
++++ b/fs/fuse/dev.c
+@@ -335,6 +335,7 @@ void fuse_request_end(struct fuse_req *req)
+ 		/* Wake up waiter sleeping in request_wait_answer() */
+ 		wake_up(&req->waitq);
+ 		trace_android_vh_fuse_request_end(current);
++		trace_android_vh_fuse_request_end_ext(req, current);
+ 	}
+ 
+ 	if (test_bit(FR_ASYNC, &req->flags))
+@@ -1280,6 +1281,7 @@ static ssize_t fuse_dev_do_read(struct fuse_dev *fud, struct file *file,
+ 	}
+ 
+ 	req = list_entry(fiq->pending.next, struct fuse_req, list);
++	trace_android_vh_fuse_request_fetch(req, current);
+ 	clear_bit(FR_PENDING, &req->flags);
+ 	list_del_init(&req->list);
+ 	spin_unlock(&fiq->lock);
+diff --git a/include/linux/sched/task.h b/include/linux/sched/task.h
+index a23af225c..37c17ca78 100644
+--- a/include/linux/sched/task.h
++++ b/include/linux/sched/task.h
+@@ -54,6 +54,9 @@ extern spinlock_t mmlist_lock;
+ 
+ extern union thread_union init_thread_union;
+ extern struct task_struct init_task;
++#ifdef CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE
++extern u64 vendor_data_pad[CONFIG_GKI_TASK_STRUCT_VENDOR_SIZE_MAX / sizeof(u64)];
++#endif
+ 
+ extern int lockdep_tasklist_lock_is_held(void);
+ 
+diff --git a/include/trace/hooks/dmabuf.h b/include/trace/hooks/dmabuf.h
+index 454918a7b..020ee9e32 100644
+--- a/include/trace/hooks/dmabuf.h
++++ b/include/trace/hooks/dmabuf.h
+@@ -35,6 +35,14 @@ DECLARE_HOOK(android_vh_dma_buf_attr_show_start,
+ DECLARE_HOOK(android_vh_dma_buf_attr_show_end,
+ 		TP_PROTO(struct dma_buf *dmabuf),
+ 		TP_ARGS(dmabuf));
++
++DECLARE_HOOK(android_vh_dma_heap_buffer_alloc_lat_start,
++	TP_PROTO(unsigned long long *stime),
++	TP_ARGS(stime));
++DECLARE_HOOK(android_vh_dma_heap_buffer_alloc_lat_end,
++	TP_PROTO(unsigned long long stime, size_t len, struct dma_buf *dma_buf),
++	TP_ARGS(stime, len, dma_buf));
++
+ #endif /* _TRACE_HOOK_DMABUF_H */
+ /* This part must be outside protection */
+ #include <trace/define_trace.h>
+diff --git a/include/trace/hooks/dtask.h b/include/trace/hooks/dtask.h
+index 1d3cac783..afa6f36cf 100644
+--- a/include/trace/hooks/dtask.h
++++ b/include/trace/hooks/dtask.h
+@@ -175,6 +175,11 @@ DECLARE_HOOK(android_vh_read_lazy_flag,
+ DECLARE_HOOK(android_vh_set_tsk_need_resched_lazy,
+ 	TP_PROTO(struct task_struct *p, struct rq *rq, int *need_lazy),
+ 	TP_ARGS(p, rq, need_lazy));
++
++DECLARE_HOOK(android_vh_percpu_rwsem_init,
++	TP_PROTO(struct percpu_rw_semaphore *sem),
++	TP_ARGS(sem));
++
+ #endif /* _TRACE_HOOK_DTASK_H */
+ 
+ /* This part must be outside protection */
+diff --git a/include/trace/hooks/fuse.h b/include/trace/hooks/fuse.h
+index a4267b47d..299bed479 100644
+--- a/include/trace/hooks/fuse.h
++++ b/include/trace/hooks/fuse.h
+@@ -19,6 +19,14 @@ DECLARE_HOOK(android_vh_fuse_request_end,
+ 	TP_PROTO(struct task_struct *self),
+ 	TP_ARGS(self));
+ 
++struct fuse_req;
++DECLARE_HOOK(android_vh_fuse_request_end_ext,
++	TP_PROTO(struct fuse_req *req, struct task_struct *self),
++	TP_ARGS(req, self));
++DECLARE_HOOK(android_vh_fuse_request_fetch,
++	TP_PROTO(struct fuse_req *req, struct task_struct *self),
++	TP_ARGS(req, self));
++
+ #endif /* _TRACE_HOOK_FUSE_H */
+ /* This part must be outside protection */
+ #include <trace/define_trace.h>
+diff --git a/include/trace/hooks/mm.h b/include/trace/hooks/mm.h
+index 81e7bfa29..eba86d670 100644
+--- a/include/trace/hooks/mm.h
++++ b/include/trace/hooks/mm.h
+@@ -669,6 +669,42 @@ DECLARE_RESTRICTED_HOOK(android_rvh_gup_longterm_locked,
+ 		unsigned long start, unsigned long nr_pages,
+ 		struct page **pages),
+ 	TP_ARGS(rc, nr_pinned_pages, start, nr_pages, pages), 5);
++struct cma;
++struct compact_control;
++struct readahead_control;
++struct file_ra_state;
++DECLARE_HOOK(android_vh_cma_alloc_bypass,
++	TP_PROTO(struct cma *cma, unsigned long count, unsigned int align,
++		gfp_t gfp_mask, struct page **page, bool *bypass),
++	TP_ARGS(cma, count, align, gfp_mask, page, bypass));
++DECLARE_HOOK(android_vh_cma_alloc_end,
++	TP_PROTO(struct cma *cma, unsigned long pfn, const struct page *pages,
++		unsigned long count, unsigned int align, int ret),
++	TP_ARGS(cma, pfn, pages, count, align, ret));
++DECLARE_HOOK(android_vh_cma_alloc_lat_end,
++	TP_PROTO(unsigned long long stime,unsigned long count),
++	TP_ARGS(stime,count));
++DECLARE_HOOK(android_vh_cma_alloc_lat_start,
++	TP_PROTO(unsigned long long *stime),
++	TP_ARGS(stime));
++DECLARE_HOOK(android_vh_cma_release_bypass,
++	TP_PROTO(struct cma *cma, const struct page *pages, unsigned long count,
++		bool *bypass),
++	TP_ARGS(cma, pages, count, bypass));
++DECLARE_HOOK(android_vh_compact_bypass,
++	TP_PROTO(struct compact_control *cc, bool *bypass),
++	TP_ARGS(cc, bypass));
++DECLARE_HOOK(android_vh_mm_direct_reclaim_end,
++       TP_PROTO(unsigned int order, u64 stime),
++       TP_ARGS(order, stime));
++DECLARE_HOOK(android_vh_mm_direct_reclaim_start,
++       TP_PROTO(u64 *stime),
++       TP_ARGS(stime));
++DECLARE_HOOK(android_vh_page_cache_ra_order_bypass,
++	TP_PROTO(struct readahead_control *ractl, struct file_ra_state *ra,
++		 int new_order, gfp_t *gfp, bool *bypass),
++	TP_ARGS(ractl, ra, new_order, gfp, bypass));
++
+ #endif /* _TRACE_HOOK_MM_H */
+ 
+ /* This part must be outside protection */
+diff --git a/include/trace/hooks/rcu.h b/include/trace/hooks/rcu.h
+new file mode 100644
+index 000000000..5354da862
+--- /dev/null
++++ b/include/trace/hooks/rcu.h
+@@ -0,0 +1,33 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#undef TRACE_SYSTEM
++#define TRACE_SYSTEM rcu
++
++#undef TRACE_INCLUDE_PATH
++#define TRACE_INCLUDE_PATH trace/hooks
++
++#if !defined(_TRACE_HOOK_RCU_H) || defined(TRACE_HEADER_MULTI_READ)
++#define _TRACE_HOOK_RCU_H
++
++#include <trace/hooks/vendor_hooks.h>
++struct rt_mutex;
++
++DECLARE_HOOK(android_vh_sync_rcu_wait_start,
++	TP_PROTO(struct task_struct *self),
++	TP_ARGS(self));
++
++DECLARE_HOOK(android_vh_sync_rcu_wait_end,
++	TP_PROTO(struct task_struct *self),
++	TP_ARGS(self));
++
++DECLARE_HOOK(android_vh_rcu_boost_start,
++	TP_PROTO(struct rt_mutex *mtx, struct task_struct *t),
++	TP_ARGS(mtx, t));
++
++DECLARE_HOOK(android_vh_rcu_boost_end,
++	TP_PROTO(struct rt_mutex *mtx, struct task_struct *t),
++	TP_ARGS(mtx, t));
++
++#endif /* _TRACE_HOOK_RCU_H */
++
++/* This part must be outside protection */
++#include <trace/define_trace.h>
+diff --git a/include/trace/hooks/sched.h b/include/trace/hooks/sched.h
+index 1132ed844..024c08541 100644
+--- a/include/trace/hooks/sched.h
++++ b/include/trace/hooks/sched.h
+@@ -497,6 +497,14 @@ DECLARE_HOOK(android_vh_put_task,
+ 	TP_PROTO(struct task_struct *p),
+ 	TP_ARGS(p));
+ 
++struct rw_semaphore;
++DECLARE_HOOK(android_vh_mmap_lock_init,
++	TP_PROTO(struct rw_semaphore *sem),
++	TP_ARGS(sem));
++DECLARE_HOOK(android_vh_mmap_lock_free,
++	TP_PROTO(struct rw_semaphore *sem),
++	TP_ARGS(sem));
++
+ #endif /* _TRACE_HOOK_SCHED_H */
+ /* This part must be outside protection */
+ #include <trace/define_trace.h>
+diff --git a/init/Kconfig.gki b/init/Kconfig.gki
+index d3d57b7e0..8c7834c08 100644
+--- a/init/Kconfig.gki
++++ b/init/Kconfig.gki
+@@ -251,6 +251,21 @@ config GKI_NET_XFRM_HACKS
+ 	help
+ 	  Android Networking tests fail without this.
+ 
++config GKI_DYNAMIC_TASK_STRUCT_SIZE
++	bool "Dynamic task_struct size needed for GKI"
++	select ARCH_WANTS_DYNAMIC_TASK_STRUCT
++	help
++	  Avoid static allocation of memory for vendor data in task_struct.
++
++config GKI_TASK_STRUCT_VENDOR_SIZE_MAX
++	int "Max vendor data size in bytes"
++	default 512
++	depends on GKI_DYNAMIC_TASK_STRUCT_SIZE
++	help
++	  Allows vendor to choose the maximum size which can be added to
++	  task_struct dynamically when the GKI_DYNAMIC_TASK_STRUCT_SIZE
++	  option is enabled.
++
+ # Atrocities needed for
+ # a) building GKI modules in separate tree, or
+ # b) building drivers that are not modularizable
+@@ -285,6 +300,7 @@ config GKI_HACKS_TO_FIX
+ 	select GKI_HIDDEN_MM_CONFIGS
+ 	select GKI_HIDDEN_ETHERNET_CONFIGS
+ 	select GKI_HIDDEN_DMA_CONFIGS
++	select GKI_DYNAMIC_TASK_STRUCT_SIZE
+ 
+ 	help
+ 	  Dummy config option used to enable core functionality used by
+diff --git a/init/init_task.c b/init/init_task.c
+index d80c007ab..b0f8b0a10 100644
+--- a/init/init_task.c
++++ b/init/init_task.c
+@@ -218,6 +218,11 @@ struct task_struct init_task
+ };
+ EXPORT_SYMBOL(init_task);
+ 
++#ifdef CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE
++u64 vendor_data_pad[CONFIG_GKI_TASK_STRUCT_VENDOR_SIZE_MAX / sizeof(u64)];
++EXPORT_SYMBOL_GPL(vendor_data_pad);
++#endif
++
+ /*
+  * Initial thread structure. Alignment of this is handled by a special
+  * linker map entry.
+diff --git a/init/main.c b/init/main.c
+index 230f0a0bd..825a775f7 100644
+--- a/init/main.c
++++ b/init/main.c
+@@ -980,6 +980,31 @@ static void __init print_kernel_cmdline(const char *cmdline)
+ 		pr_notice("%s%s\n", KERNEL_CMDLINE_PREFIX, cmdline);
+ }
+ 
++#ifdef CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE
++static void __init setup_arch_task_struct_size(void)
++{
++	arch_task_struct_size = sizeof(struct task_struct);
++}
++
++static int __init task_struct_vendor_size_setup(char *str)
++{
++	u64 size;
++
++	if (!str)
++		return -EINVAL;
++
++	size = memparse(str, &str);
++
++	if (size < 0 || size > CONFIG_GKI_TASK_STRUCT_VENDOR_SIZE_MAX)
++		return -EINVAL;
++
++	arch_task_struct_size = sizeof(struct task_struct) + size;
++
++	return 0;
++}
++early_param("android_arch_task_struct_size", task_struct_vendor_size_setup);
++#endif
++
+ asmlinkage __visible __init __no_sanitize_address __noreturn __no_stack_protector
+ void start_kernel(void)
+ {
+@@ -1003,6 +1028,9 @@ void start_kernel(void)
+ 	boot_cpu_init();
+ 	page_address_init();
+ 	pr_notice("%s", linux_banner);
++#ifdef CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE
++	setup_arch_task_struct_size();
++#endif
+ 	early_security_init();
+ 	setup_arch(&command_line);
+ 	setup_boot_config();
+diff --git a/kernel/fork.c b/kernel/fork.c
+index bdc7f4a60..3d9cf5ae8 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -955,6 +955,7 @@ void __mmdrop(struct mm_struct *mm)
+ 	mm_pasid_drop(mm);
+ 	mm_destroy_cid(mm);
+ 	percpu_counter_destroy_many(mm->rss_stat, NR_MM_COUNTERS);
++	trace_android_vh_mmap_lock_free(&mm->mmap_lock);
+ 
+ 	free_mm(mm);
+ }
+@@ -1301,6 +1302,7 @@ static struct mm_struct *mm_init(struct mm_struct *mm, struct task_struct *p,
+ 	atomic_set(&mm->mm_count, 1);
+ 	seqcount_init(&mm->write_protect_seq);
+ 	mmap_init_lock(mm);
++	trace_android_vh_mmap_lock_init(&mm->mmap_lock);
+ 	INIT_LIST_HEAD(&mm->mmlist);
+ #ifdef CONFIG_PER_VMA_LOCK
+ 	mm->mm_lock_seq = 0;
+diff --git a/kernel/locking/percpu-rwsem.c b/kernel/locking/percpu-rwsem.c
+index fab181e95..7e1bd3953 100644
+--- a/kernel/locking/percpu-rwsem.c
++++ b/kernel/locking/percpu-rwsem.c
+@@ -41,6 +41,7 @@ int __percpu_init_rwsem(struct percpu_rw_semaphore *sem,
+ 	debug_check_no_locks_freed((void *)sem, sizeof(*sem));
+ 	lockdep_init_map(&sem->dep_map, name, key, 0);
+ #endif
++	trace_android_vh_percpu_rwsem_init(sem);
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(__percpu_init_rwsem);
+diff --git a/kernel/rcu/tree.c b/kernel/rcu/tree.c
+index 8be451d32..840748d8d 100644
+--- a/kernel/rcu/tree.c
++++ b/kernel/rcu/tree.c
+@@ -23,6 +23,7 @@
+ #include <linux/spinlock.h>
+ #include <linux/smp.h>
+ #include <linux/rcupdate_wait.h>
++#include <trace/hooks/rcu.h>
+ #include <linux/interrupt.h>
+ #include <linux/sched.h>
+ #include <linux/sched/debug.h>
+diff --git a/kernel/rcu/tree_exp.h b/kernel/rcu/tree_exp.h
+index 733b18077..f1fc9ee03 100644
+--- a/kernel/rcu/tree_exp.h
++++ b/kernel/rcu/tree_exp.h
+@@ -1016,8 +1016,10 @@ void synchronize_rcu_expedited(void)
+ 
+ 	/* Wait for expedited grace period to complete. */
+ 	rnp = rcu_get_root();
++	trace_android_vh_sync_rcu_wait_start(current);
+ 	wait_event(rnp->exp_wq[rcu_seq_ctr(s) & 0x3],
+ 		   sync_exp_work_done(s));
++	trace_android_vh_sync_rcu_wait_end(current);
+ 	smp_mb(); /* Work actions happen before return. */
+ 
+ 	/* Let the next expedited grace period start. */
+diff --git a/kernel/rcu/tree_plugin.h b/kernel/rcu/tree_plugin.h
+index 8707f155a..5c9b476cc 100644
+--- a/kernel/rcu/tree_plugin.h
++++ b/kernel/rcu/tree_plugin.h
+@@ -1130,7 +1130,9 @@ static int rcu_boost(struct rcu_node *rnp)
+ 	rt_mutex_init_proxy_locked(&rnp->boost_mtx.rtmutex, t);
+ 	raw_spin_unlock_irqrestore_rcu_node(rnp, flags);
+ 	/* Lock only for side effect: boosts task t's priority. */
++	trace_android_vh_rcu_boost_start(&rnp->boost_mtx, t);
+ 	rt_mutex_lock(&rnp->boost_mtx);
++	trace_android_vh_rcu_boost_end(&rnp->boost_mtx, t);
+ 	rt_mutex_unlock(&rnp->boost_mtx);  /* Then keep lockdep happy. */
+ 	rnp->n_boosts++;
+ 
+diff --git a/kernel/sched/vendor_hooks.c b/kernel/sched/vendor_hooks.c
+index 0d028b4c1..24dc262b4 100644
+--- a/kernel/sched/vendor_hooks.c
++++ b/kernel/sched/vendor_hooks.c
+@@ -126,3 +126,6 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_before_pick_task_fair);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_balance_fair);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_chk_task);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_put_task);
++
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mmap_lock_init);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mmap_lock_free);
+diff --git a/mm/cma.c b/mm/cma.c
+index 88d3bc28d..8e0cda92a 100644
+--- a/mm/cma.c
++++ b/mm/cma.c
+@@ -470,6 +470,8 @@ struct page *__cma_alloc(struct cma *cma, unsigned long count,
+ 	int ret = -ENOMEM;
+ 	int num_attempts = 0;
+ 	int max_retries = 5;
++	bool bypass = false;
++	u64 stime = 0;
+ 
+ 	if (WARN_ON_ONCE((gfp_mask & GFP_KERNEL) == 0 ||
+ 		(gfp_mask & ~(GFP_KERNEL|__GFP_NOWARN|__GFP_NORETRY)) != 0))
+@@ -478,6 +480,11 @@ struct page *__cma_alloc(struct cma *cma, unsigned long count,
+ 	if (!cma || !cma->count || !cma->bitmap)
+ 		goto out;
+ 
++	trace_android_vh_cma_alloc_bypass(cma, count, align, gfp_mask,
++				 &page, &bypass);
++	if (bypass)
++		return page;
++
+ 	pr_debug("%s(cma %p, name: %s, count %lu, align %d)\n", __func__,
+ 		(void *)cma, cma->name, count, align);
+ 
+@@ -496,6 +503,7 @@ struct page *__cma_alloc(struct cma *cma, unsigned long count,
+ 
+ 	trace_cma_alloc_start(cma->name, count, align);
+ 	trace_android_vh_cma_alloc_retry(cma->name, &max_retries);
++	trace_android_vh_cma_alloc_lat_start(&stime);
+ 	for (;;) {
+ 		spin_lock_irq(&cma->lock);
+ 		bitmap_no = bitmap_find_next_zero_area_off(cma->bitmap,
+@@ -557,6 +565,7 @@ struct page *__cma_alloc(struct cma *cma, unsigned long count,
+ 	}
+ 
+ 	trace_cma_alloc_finish(cma->name, pfn, page, count, align, ret);
++	trace_android_vh_cma_alloc_end(cma, pfn, page, count, align, ret);
+ 
+ 	/*
+ 	 * CMA can allocate multiple page blocks, which results in different
+@@ -576,6 +585,7 @@ struct page *__cma_alloc(struct cma *cma, unsigned long count,
+ 
+ 	pr_debug("%s(): returned %p\n", __func__, page);
+ out:
++	trace_android_vh_cma_alloc_lat_end(stime, count);
+ 	if (page) {
+ 		count_vm_event(CMA_ALLOC_SUCCESS);
+ 		cma_sysfs_account_success_pages(cma, count);
+@@ -640,6 +650,7 @@ bool cma_release(struct cma *cma, const struct page *pages,
+ 		 unsigned long count)
+ {
+ 	unsigned long pfn;
++	bool bypass = false;
+ 
+ 	if (!cma_pages_valid(cma, pages, count))
+ 		return false;
+@@ -650,6 +661,10 @@ bool cma_release(struct cma *cma, const struct page *pages,
+ 
+ 	VM_BUG_ON(pfn + count > cma->base_pfn + cma->count);
+ 
++	trace_android_vh_cma_release_bypass(cma, pages, count, &bypass);
++	if (bypass)
++		return true;
++
+ 	free_contig_range(pfn, count);
+ 	cma_clear_bitmap(cma, pfn, count);
+ 	trace_cma_release(cma->name, pfn, pages, count);
+diff --git a/mm/compaction.c b/mm/compaction.c
+index 89570cd88..f548dd277 100644
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -2216,6 +2216,7 @@ static enum compact_result __compact_finished(struct compact_control *cc)
+ 	const int migratetype = cc->migratetype;
+ 	int ret;
+ 	bool abort_compact = false;
++	bool bypass = false;
+ 
+ 	/* Compaction run completes if the migrate and free scanner meet */
+ 	if (compact_scanners_met(cc)) {
+@@ -2256,6 +2257,10 @@ static enum compact_result __compact_finished(struct compact_control *cc)
+ 		goto out;
+ 	}
+ 
++	trace_android_vh_compact_bypass(cc, &bypass);
++	if (bypass)
++		return COMPACT_SUCCESS;
++
+ 	if (is_via_compact_memory(cc->order)) {
+ 		bool compact_enough = false;
+ 
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index d232104bd..0cdbca125 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -4177,9 +4177,11 @@ __alloc_pages_direct_reclaim(gfp_t gfp_mask, unsigned int order,
+ 	struct page *page = NULL;
+ 	unsigned long pflags;
+ 	bool drained = false;
++	u64 stime = 0;
+ 	bool skip_pcp_drain = false;
+ 
+ 	trace_android_vh_mm_direct_reclaim_enter(order);
++	trace_android_vh_mm_direct_reclaim_start(&stime);
+ 	psi_memstall_enter(&pflags);
+ 	*did_some_progress = __perform_reclaim(gfp_mask, order, ac);
+ 	if (unlikely(!(*did_some_progress)))
+@@ -4206,6 +4208,7 @@ __alloc_pages_direct_reclaim(gfp_t gfp_mask, unsigned int order,
+ out:
+ 	psi_memstall_leave(&pflags);
+ 	trace_android_vh_mm_direct_reclaim_exit(*did_some_progress, retry_times);
++	trace_android_vh_mm_direct_reclaim_end(order, stime);
+ 	return page;
+ }
+ 
+diff --git a/mm/readahead.c b/mm/readahead.c
+index 00cb29845..f8527ddba 100644
+--- a/mm/readahead.c
++++ b/mm/readahead.c
+@@ -515,10 +515,16 @@ void page_cache_ra_order(struct readahead_control *ractl,
+ 	unsigned int nofs;
+ 	int err = 0;
+ 	gfp_t gfp = readahead_gfp_mask(mapping);
++	bool bypass = false;
+ 
+ 	if (!mapping_large_folio_support(mapping) || ra->size < 4)
+ 		goto fallback;
+ 
++	trace_android_vh_page_cache_ra_order_bypass(ractl, ra, new_order, &gfp,
++						    &bypass);
++	if (bypass)
++		goto fallback;
++
+ 	limit = min(limit, index + ra->size - 1);
+ 
+ 	if (new_order < MAX_PAGECACHE_ORDER) {

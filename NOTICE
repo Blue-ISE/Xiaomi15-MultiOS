@@ -1,0 +1,26 @@
+Xiaomi15-MultiOS
+Copyright 2026 Xiaomi15-MultiOS Contributors
+
+Maintainer: @Blue-ISE
+Project: https://github.com/Blue-ISE/Xiaomi15-MultiOS
+
+项目原创 Android 用户空间代码、主机工具、测试和文档采用 Apache License 2.0，
+下列例外及上游已有声明优先。完整许可文本见 LICENSE。
+
+BuildSystem/build_os4/patches 下的 Linux 内核补丁以及
+Tests/host/f2fs_backing_*.c 和 Tests/host/f2fs_backing_*.h
+采用 GPL-2.0-only，见 LICENSES/GPL-2.0-only.txt。
+内核上下文及上游贡献保留原作者权利。P2-0001 保留原始作者与签署记录。
+上游 Linux 提交为 55a0fbd2ac3fe8f61a30ea697b2eb3034f6778c8。
+
+Android Open Source Project (Apache-2.0)
+GateKeeperProxy 相关测试片段及适配逻辑参考 AOSP gatekeeperd。
+IBootControl.aidl 来自 AOSP hardware/interfaces，保留文件内版权声明。
+Copyright (C) 2022 The Android Open Source Project
+
+KernelSU (Apache-2.0)
+仅包含 kernelsu@3.3.0 的 WebUI JavaScript SDK。
+SDK、AIDL、相应许可的来源及文件校验值见
+MultiOS/slot_manager/ksu/third_party/NOTICE.md 和 sources.json。
+
+本项目独立维护。产品、系统及商标名称用于说明适配对象。

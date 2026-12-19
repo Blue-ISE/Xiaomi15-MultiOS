@@ -1,0 +1,96 @@
+// Xiaomi15-MultiOS
+// Copyright 2026 Xiaomi15-MultiOS Contributors
+//
+// Original project:
+// https://github.com/Blue-ISE/Xiaomi15-MultiOS
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// An independently selected normal Android vendor executable. No init service,
+// ready property, profile or policy is installed by selecting this module.
+cc_defaults {
+    name: "multios_storage_vendor_defaults",
+    enabled: select((soong_config_variable("multios_recovery", "native_only"), arch()), {
+        ("true", "arm64"): true,
+        (default, default): false,
+    }),
+    vendor: true,
+    host_supported: false,
+    compile_multilib: "64",
+    c_std: "gnu11",
+    cflags: ["-Wall", "-Wextra", "-Werror", "-DMULTIOS_PRODUCTION_VENDOR=1"],
+    header_libs: ["multios_storage_vendor_headers"],
+    stl: "none",
+}
+
+cc_library_static {
+    name: "libmultios_storage_vendor",
+    defaults: ["multios_storage_vendor_defaults"],
+    srcs: [":multios_storage_vendor_sources", ":multios_existing_thin_profile_source"],
+    shared_libs: ["libexpat"],
+}
+
+cc_binary {
+    name: "multios-thin-activate-a",
+    defaults: ["multios_storage_vendor_defaults"],
+    srcs: [":multios_storage_vendor_entry", "native/ready_notify.c"],
+    static_libs: ["libmultios_storage_vendor"],
+    shared_libs: ["libexpat", "libselinux"],
+}
+
+// Explicit first-install image only. Reuses the same caller and libraries,
+// rejecting any existing mapping before writable DM or ready notification.
+cc_binary {
+    name: "multios-thin-first-install-a",
+    defaults: ["multios_storage_vendor_defaults"],
+    cflags: ["-DMULTIOS_PRODUCTION_FIRST_INSTALL=1"],
+    srcs: [":multios_storage_vendor_entry", "native/ready_notify.c"],
+    static_libs: ["libmultios_storage_vendor"],
+    shared_libs: ["libexpat", "libselinux"],
+}
+
+// Read-only bounded verifier. Selecting it installs no init service, profile,
+// property writer or policy; proposals remain blocked on those separate gates.
+cc_binary {
+    name: "multios-thin-ready-a",
+    defaults: ["multios_storage_vendor_defaults"],
+    srcs: ["native/ready_main.c", "native/ready_wait.c"],
+}
+
+// Compile the entire B library separately so profile selection, publication
+// and fstab seals cannot inherit A constants from an already compiled archive.
+cc_defaults {
+    name: "multios_storage_vendor_b_defaults",
+    defaults: ["multios_storage_vendor_defaults"],
+    cflags: ["-DMULTIOS_PRODUCTION_SLOT_B=1"],
+}
+
+cc_library_static {
+    name: "libmultios_storage_vendor_b",
+    defaults: ["multios_storage_vendor_b_defaults"],
+    srcs: [":multios_storage_vendor_sources", ":multios_existing_thin_profile_source"],
+    shared_libs: ["libexpat"],
+}
+
+cc_binary {
+    name: "multios-thin-activate-b",
+    defaults: ["multios_storage_vendor_b_defaults"],
+    srcs: [":multios_storage_vendor_entry", "native/ready_notify.c"],
+    static_libs: ["libmultios_storage_vendor_b"],
+    shared_libs: ["libexpat", "libselinux"],
+}
+
+cc_binary {
+    name: "multios-thin-first-install-b",
+    defaults: ["multios_storage_vendor_b_defaults"],
+    cflags: ["-DMULTIOS_PRODUCTION_FIRST_INSTALL=1"],
+    srcs: [":multios_storage_vendor_entry", "native/ready_notify.c"],
+    static_libs: ["libmultios_storage_vendor_b"],
+    shared_libs: ["libexpat", "libselinux"],
+}
+
+cc_binary {
+    name: "multios-thin-ready-b",
+    defaults: ["multios_storage_vendor_b_defaults"],
+    srcs: ["native/ready_main.c", "native/ready_wait.c"],
+}

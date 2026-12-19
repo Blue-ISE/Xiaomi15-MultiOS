@@ -1,0 +1,929 @@
+--- a/fs/f2fs/Makefile
++++ b/fs/f2fs/Makefile
+@@ -10,3 +10,6 @@
+ f2fs-$(CONFIG_FS_VERITY) += verity.o
+ f2fs-$(CONFIG_F2FS_FS_COMPRESSION) += compress.o
+ f2fs-$(CONFIG_F2FS_IOSTAT) += iostat.o
++
++# Static lab envelope; never changes raw super/checkpoint geometry.
++f2fs-y += backing-envelope.o
+--- /dev/null
++++ b/fs/f2fs/backing-envelope-core.h
+@@ -0,0 +1,57 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef F2FS_BACKING_ENVELOPE_CORE_H
++#define F2FS_BACKING_ENVELOPE_CORE_H
++
++/* An identified Thin RO mount must use the native hardware-readonly gates,
++ * even when the pool cannot report healthy capacity. Unknown/non-Thin stays
++ * on its original path. This decision needs no filesystem metadata. */
++static inline int f2fs_envelope_early_readonly(int requested_ro,
++		int identified_thin)
++{
++	return requested_ro && identified_thin;
++}
++
++enum f2fs_envelope_chunk_action {
++	F2FS_ENVELOPE_KEEP,
++	F2FS_ENVELOPE_REJECT_MISSING,
++	F2FS_ENVELOPE_RESTORE_METADATA,
++	F2FS_ENVELOPE_ZERO_INVALID,
++};
++
++static inline enum f2fs_envelope_chunk_action f2fs_envelope_chunk_policy(
++		int created, int required, int metadata)
++{
++	if (!created)
++		return F2FS_ENVELOPE_KEEP;
++	if (required)
++		return F2FS_ENVELOPE_REJECT_MISSING;
++	return metadata ? F2FS_ENVELOPE_RESTORE_METADATA :
++		F2FS_ENVELOPE_ZERO_INVALID;
++}
++
++/* Portable arithmetic shared verbatim by the kernel and host probe. */
++static inline unsigned long long f2fs_envelope_sub(unsigned long long a,
++		unsigned long long b)
++{
++	return a > b ? a - b : 0;
++}
++
++static inline unsigned long long f2fs_envelope_limit(unsigned long long original,
++		unsigned long long admitted, unsigned long long ovp)
++{
++	unsigned long long limit = f2fs_envelope_sub(admitted, ovp);
++
++	return original < limit ? original : limit;
++}
++
++static inline unsigned long long f2fs_envelope_spare_sections(
++		unsigned long long reserved, unsigned long long logs,
++		unsigned long long root, unsigned long long current_reserve,
++		unsigned long long section_blocks)
++{
++	unsigned long long retained = root + current_reserve;
++
++	return reserved + logs + 1 + retained / section_blocks +
++		!!(retained % section_blocks);
++}
++#endif
+--- /dev/null
++++ b/fs/f2fs/backing-envelope.c
+@@ -0,0 +1,484 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Static lab envelope. Runtime extension/reclamation is deliberately absent.
++ * The caller must exclude DM reconfiguration for the entire mount lifetime.
++ */
++#include <linux/blkdev.h>
++#include <linux/f2fs_fs.h>
++#include <linux/dm-thin-capacity.h>
++#include <linux/dm-thin-backing.h>
++#include "f2fs.h"
++#include "segment.h"
++#include "backing-envelope-core.h"
++
++struct envelope_lease {
++	struct list_head list;
++	struct dm_thin_backing_lease *lease;
++};
++
++struct f2fs_backing_envelope {
++	unsigned long *admitted, *alloc_segmap, *alloc_secmap;
++	unsigned long *required, *selected;
++	struct list_head leases;
++	unsigned int chunk_blocks, chunks, free_segments, free_sections;
++	block_t user_limit;
++	bool active;
++};
++
++/* Called immediately after sbi->sb is set, before raw-super/SIT/inode reads
++ * can record errors on disk. The query has no writes or leases and requires
++ * none of the not-yet-initialized F2FS locks or raw-super fields. */
++void f2fs_backing_mount_probe(struct f2fs_sb_info *sbi)
++{
++	struct dm_thin_capacity cap = { .state = DM_THIN_CAPACITY_NOT_THIN };
++
++	if (!f2fs_readonly(sbi->sb))
++		return;
++
++	/* Identification survives an unavailable/error capacity snapshot. */
++	dm_thin_get_capacity(sbi->sb->s_bdev, &cap);
++	sbi->backing_readonly = f2fs_envelope_early_readonly(1,
++			cap.state != DM_THIN_CAPACITY_NOT_THIN);
++}
++
++bool f2fs_backing_active(struct f2fs_sb_info *sbi)
++{
++	return sbi->backing_envelope && sbi->backing_envelope->active;
++}
++
++block_t f2fs_effective_user_blocks(struct f2fs_sb_info *sbi)
++{
++	return f2fs_backing_active(sbi) ? sbi->backing_envelope->user_limit :
++			sbi->user_block_count;
++}
++
++unsigned long *f2fs_backing_segmap(struct f2fs_sb_info *sbi)
++{
++	return f2fs_backing_active(sbi) ? sbi->backing_envelope->alloc_segmap :
++			FREE_I(sbi)->free_segmap;
++}
++
++unsigned long *f2fs_backing_secmap(struct f2fs_sb_info *sbi)
++{
++	return f2fs_backing_active(sbi) ? sbi->backing_envelope->alloc_secmap :
++			FREE_I(sbi)->free_secmap;
++}
++
++unsigned int f2fs_backing_free_segments(struct f2fs_sb_info *sbi)
++{
++	return f2fs_backing_active(sbi) ? sbi->backing_envelope->free_segments :
++			FREE_I(sbi)->free_segments;
++}
++
++unsigned int f2fs_backing_free_sections(struct f2fs_sb_info *sbi)
++{
++	return f2fs_backing_active(sbi) ? sbi->backing_envelope->free_sections :
++			FREE_I(sbi)->free_sections;
++}
++
++/* Called after a true-map change while segmap_lock is held. No I/O or sleep.
++ * The original bitmap/counts always remain the on-disk SIT facts.
++ */
++void f2fs_backing_map_changed(struct f2fs_sb_info *sbi, unsigned int segno)
++{
++	struct f2fs_backing_envelope *e = sbi->backing_envelope;
++	unsigned int sec = GET_SEC_FROM_SEG(sbi, segno), start, end, i;
++	bool used;
++
++	if (!f2fs_backing_active(sbi))
++		return;
++	used = !test_bit(segno, e->admitted) ||
++		test_bit(segno, FREE_I(sbi)->free_segmap);
++	if (used != test_bit(segno, e->alloc_segmap)) {
++		if (used) {
++			set_bit(segno, e->alloc_segmap);
++			e->free_segments--;
++		} else {
++			clear_bit(segno, e->alloc_segmap);
++			e->free_segments++;
++		}
++	}
++	start = GET_SEG_FROM_SEC(sbi, sec);
++	end = min(start + SEGS_PER_SEC(sbi), MAIN_SEGS(sbi));
++	used = test_bit(sec, FREE_I(sbi)->free_secmap);
++	for (i = start; i < end && !used; i++)
++		used = !test_bit(i, e->admitted);
++	if (used != test_bit(sec, e->alloc_secmap)) {
++		if (used) {
++			set_bit(sec, e->alloc_secmap);
++			e->free_sections--;
++		} else {
++			clear_bit(sec, e->alloc_secmap);
++			e->free_sections++;
++		}
++	}
++}
++
++bool f2fs_backing_admitted(struct f2fs_sb_info *sbi, unsigned int segno)
++{
++	return !f2fs_backing_active(sbi) || (segno < MAIN_SEGS(sbi) &&
++			test_bit(segno, sbi->backing_envelope->admitted));
++}
++
++static void envelope_mark_section(struct f2fs_sb_info *sbi, unsigned int segno)
++{
++	unsigned int start = GET_SEG_FROM_SEC(sbi, GET_SEC_FROM_SEG(sbi, segno));
++	unsigned int end = min(start + SEGS_PER_SEC(sbi), MAIN_SEGS(sbi));
++
++	bitmap_set(sbi->backing_envelope->admitted, start, end - start);
++}
++
++/* Used by the original recovery-chain walker before any recovery writes. */
++void f2fs_backing_mark_block(struct f2fs_sb_info *sbi, block_t addr)
++{
++	struct f2fs_backing_envelope *e = sbi->backing_envelope;
++	u64 end = (u64)MAIN_BLKADDR(sbi) + SEGS_TO_BLKS(sbi, MAIN_SEGS(sbi));
++
++	if (!e || addr < MAIN_BLKADDR(sbi) || addr >= end)
++		return;
++	envelope_mark_section(sbi, GET_SEGNO(sbi, addr));
++	set_bit(addr / e->chunk_blocks, e->required);
++}
++
++/* Explicit WRITE with data; WRITE_ZEROES may bypass default-key encryption.
++ * Only brand-new chunks proven free of all checkpoint/recovery valid blocks.
++ */
++static int envelope_plaintext_zero(struct f2fs_sb_info *sbi, sector_t sector,
++		sector_t sectors)
++{
++	while (sectors) {
++		struct bio *bio;
++		unsigned int pages = min_t(sector_t, BIO_MAX_VECS,
++				sectors >> (PAGE_SHIFT - SECTOR_SHIFT));
++		unsigned int i;
++		int err;
++
++		if (!pages)
++			return -EINVAL;
++		bio = bio_alloc(sbi->sb->s_bdev, pages,
++				REQ_OP_WRITE | REQ_SYNC, GFP_NOFS);
++		bio->bi_iter.bi_sector = sector;
++		for (i = 0; i < pages; i++) {
++			if (bio_add_page(bio, ZERO_PAGE(0), PAGE_SIZE, 0) != PAGE_SIZE) {
++				bio_put(bio);
++				return -EIO;
++			}
++		}
++		err = submit_bio_wait(bio);
++		bio_put(bio);
++		if (err)
++			return err;
++		sector += (sector_t)pages << (PAGE_SHIFT - SECTOR_SHIFT);
++		sectors -= (sector_t)pages << (PAGE_SHIFT - SECTOR_SHIFT);
++		cond_resched();
++	}
++	return 0;
++}
++
++static int envelope_prepare(struct f2fs_sb_info *sbi, unsigned int first,
++		unsigned int nr, bool existing)
++{
++	struct f2fs_backing_envelope *e = sbi->backing_envelope;
++	struct dm_thin_backing_stats stats;
++	struct envelope_lease *item;
++	sector_t chunk = SECTOR_FROM_BLOCK(e->chunk_blocks);
++	unsigned int i;
++	int err;
++
++	item = kzalloc(sizeof(*item), GFP_NOFS);
++	if (!item)
++		return -ENOMEM;
++	err = dm_thin_backing_prepare_pin(sbi->sb->s_bdev->bd_dev,
++			(sector_t)first * chunk, (sector_t)nr * chunk,
++			&item->lease);
++	if (err) {
++		kfree(item);
++		return err;
++	}
++	/* Publish to the cleanup list immediately; initialization can fail. */
++	list_add_tail(&item->list, &e->leases);
++	err = dm_thin_backing_query(item->lease, &stats);
++	if (err)
++		return err;
++	if (stats.mapped != nr || stats.pinned != nr)
++		return -ESTALE;
++	if (f2fs_envelope_chunk_policy(stats.created, existing, false) ==
++			F2FS_ENVELOPE_REJECT_MISSING)
++		return -EFSCORRUPTED;
++	if (!stats.created)
++		return 0;
++	if (stats.created == nr)
++		return envelope_plaintext_zero(sbi, (sector_t)first * chunk,
++				(sector_t)nr * chunk);
++
++	/* Mixed range: keep parent pinned and identify new chunks individually.
++	 * Never zero an existing mapping just because its batch had a hole. */
++	for (i = 0; i < nr; i++) {
++		struct dm_thin_backing_lease *one;
++		int release_err;
++
++		err = dm_thin_backing_prepare_pin(sbi->sb->s_bdev->bd_dev,
++				(sector_t)(first + i) * chunk, chunk, &one);
++		if (err)
++			return err;
++		err = dm_thin_backing_query(one, &stats);
++		if (!err && stats.created)
++			err = envelope_plaintext_zero(sbi,
++					(sector_t)(first + i) * chunk, chunk);
++		release_err = dm_thin_backing_release(one, true);
++		if (err || release_err)
++			return err ?: release_err;
++	}
++	return 0;
++}
++
++static int envelope_metadata_io(struct f2fs_sb_info *sbi,
++		struct page **pages, unsigned int nr_pages, sector_t sector, bool write)
++{
++	unsigned int done = 0;
++
++	while (done < nr_pages) {
++		unsigned int nr = min_t(unsigned int, BIO_MAX_VECS, nr_pages - done);
++		struct bio *bio = bio_alloc(sbi->sb->s_bdev, nr,
++				write ? REQ_OP_WRITE | REQ_SYNC : REQ_OP_READ, GFP_NOFS);
++		unsigned int i;
++		int err;
++
++		bio->bi_iter.bi_sector = sector;
++		for (i = 0; i < nr; i++) {
++			if (bio_add_page(bio, pages[done + i], PAGE_SIZE, 0) != PAGE_SIZE) {
++				bio_put(bio);
++				return -EIO;
++			}
++		}
++		err = submit_bio_wait(bio);
++		bio_put(bio);
++		if (err)
++			return err;
++		done += nr;
++		sector += (sector_t)nr << (PAGE_SHIFT - SECTOR_SHIFT);
++	}
++	return 0;
++}
++
++/* Metadata has meaningful old plaintext even when its lower chunk is a hole.
++ * Snapshot BEFORE prepare, and restore only newly-created mappings through the
++ * top device. An existing mapping is never rewritten. Bootstrap is before all
++ * F2FS write concurrency and the external caller excludes DM replacement.
++ */
++static int envelope_metadata_prepare(struct f2fs_sb_info *sbi, unsigned int chunk)
++{
++	struct f2fs_backing_envelope *e = sbi->backing_envelope;
++	struct dm_thin_backing_stats stats;
++	unsigned int nr = e->chunk_blocks, i;
++	struct page **pages;
++	struct envelope_lease *item;
++	sector_t sectors = SECTOR_FROM_BLOCK(e->chunk_blocks);
++	sector_t sector = (sector_t)chunk * sectors;
++	int err = -ENOMEM;
++
++	pages = kcalloc(nr, sizeof(*pages), GFP_NOFS);
++	if (!pages)
++		return -ENOMEM;
++	for (i = 0; i < nr; i++) {
++		pages[i] = alloc_page(GFP_NOFS);
++		if (!pages[i])
++			goto free_pages;
++	}
++	err = envelope_metadata_io(sbi, pages, nr, sector, false);
++	if (err)
++		goto free_pages;
++	item = kzalloc(sizeof(*item), GFP_NOFS);
++	if (!item) {
++		err = -ENOMEM;
++		goto free_pages;
++	}
++	err = dm_thin_backing_prepare_pin(sbi->sb->s_bdev->bd_dev,
++			sector, sectors, &item->lease);
++	if (err) {
++		kfree(item);
++		goto free_pages;
++	}
++	list_add_tail(&item->list, &e->leases);
++	err = dm_thin_backing_query(item->lease, &stats);
++	if (!err && (stats.mapped != 1 || stats.pinned != 1))
++		err = -ESTALE;
++	if (!err && f2fs_envelope_chunk_policy(stats.created, false, true) ==
++			F2FS_ENVELOPE_RESTORE_METADATA)
++		err = envelope_metadata_io(sbi, pages, nr, sector, true);
++free_pages:
++	for (i = 0; i < nr; i++)
++		if (pages[i])
++			__free_page(pages[i]);
++	kfree(pages);
++	return err;
++}
++
++void f2fs_backing_destroy(struct f2fs_sb_info *sbi)
++{
++	struct f2fs_backing_envelope *e = sbi->backing_envelope;
++	struct envelope_lease *item, *tmp;
++
++	if (!e)
++		return;
++	/* On normal teardown no filesystem I/O remains. On bootstrap failure
++	 * no recovery/quota/orphan writes were allowed to start. */
++	sbi->backing_envelope = NULL;
++	list_for_each_entry_safe(item, tmp, &e->leases, list) {
++		int err = dm_thin_backing_release(item->lease, !e->active);
++		if (err)
++			f2fs_warn(sbi, "backing envelope release failed: %d", err);
++		kfree(item);
++	}
++	bitmap_free(e->admitted);
++	bitmap_free(e->alloc_segmap);
++	bitmap_free(e->alloc_secmap);
++	bitmap_free(e->selected);
++	bitmap_free(e->required);
++	kfree(e);
++}
++
++int f2fs_backing_bootstrap(struct f2fs_sb_info *sbi)
++{
++	struct dm_thin_capacity capacity;
++	struct f2fs_backing_envelope *e;
++	u64 main_end, spare, blocks, retained;
++	unsigned int seg, sec, i, first, end;
++	int err;
++
++	err = dm_thin_get_capacity(sbi->sb->s_bdev, &capacity);
++	if (capacity.state == DM_THIN_CAPACITY_NOT_THIN)
++		return 0;
++	if (f2fs_readonly(sbi->sb)) {
++		/* Cold inspection needs no write authority. RW remount is refused. */
++		if (!test_opt(sbi, NORECOVERY) && !test_opt(sbi, DISABLE_ROLL_FORWARD))
++			return -EOPNOTSUPP;
++		sbi->backing_readonly = true;
++		return 0;
++	}
++	if (err || capacity.state != DM_THIN_CAPACITY_HEALTHY)
++		return err ?: -EOPNOTSUPP;
++	/* Lab implementation excludes modes whose obligations were not proven.
++	 * Reject a remount too (super.c), so these cannot be enabled later. */
++	if (f2fs_is_multi_device(sbi) ||
++			f2fs_sb_has_blkzoned(sbi) || !f2fs_lfs_mode(sbi) ||
++			test_opt(sbi, DISABLE_CHECKPOINT) ||
++			is_set_ckpt_flags(sbi, CP_DISABLED_FLAG))
++		return -EOPNOTSUPP;
++	if (!capacity.chunk_sectors ||
++			capacity.chunk_sectors % (PAGE_SIZE >> SECTOR_SHIFT))
++		return -EOPNOTSUPP;
++	e = kzalloc(sizeof(*e), GFP_KERNEL);
++	if (!e)
++		return -ENOMEM;
++	INIT_LIST_HEAD(&e->leases);
++	sbi->backing_envelope = e;
++	e->chunk_blocks = capacity.chunk_sectors >> F2FS_LOG_SECTORS_PER_BLOCK;
++	main_end = (u64)MAIN_BLKADDR(sbi) + SEGS_TO_BLKS(sbi, MAIN_SEGS(sbi));
++	/* Whole sections/chunks only; tail or offset chunks need extra proof. */
++	if (!e->chunk_blocks || MAIN_BLKADDR(sbi) % e->chunk_blocks ||
++			BLKS_PER_SEG(sbi) % e->chunk_blocks ||
++			main_end % e->chunk_blocks) {
++		err = -EOPNOTSUPP;
++		goto fail;
++	}
++	e->chunks = div_u64(main_end, e->chunk_blocks);
++	e->admitted = bitmap_zalloc(MAIN_SEGS(sbi), GFP_KERNEL);
++	e->alloc_segmap = bitmap_zalloc(MAIN_SEGS(sbi), GFP_KERNEL);
++	e->alloc_secmap = bitmap_zalloc(MAIN_SECS(sbi), GFP_KERNEL);
++	e->selected = bitmap_zalloc(e->chunks, GFP_KERNEL);
++	e->required = bitmap_zalloc(e->chunks, GFP_KERNEL);
++	if (!e->admitted || !e->alloc_segmap || !e->alloc_secmap ||
++			!e->selected || !e->required) {
++		err = -ENOMEM;
++		goto fail;
++	}
++	/* Fixed metadata is snapshotted before preparing any missing mapping. */
++	for (seg = 0; seg < MAIN_SEGS(sbi); seg++) {
++		struct seg_entry *se = get_seg_entry(sbi, seg);
++
++		if (test_bit(seg, FREE_I(sbi)->free_segmap) ||
++				se->valid_blocks || se->ckpt_valid_blocks)
++			envelope_mark_section(sbi, seg);
++		for (i = 0; i < BLKS_PER_SEG(sbi); i++)
++			if (f2fs_test_bit(i, se->cur_valid_map) ||
++					f2fs_test_bit(i, se->ckpt_valid_map))
++				f2fs_backing_mark_block(sbi, START_BLOCK(sbi, seg) + i);
++	}
++	err = f2fs_backing_recovery_scan(sbi);
++	if (err)
++		goto fail;
++	spare = f2fs_envelope_spare_sections(reserved_sections(sbi),
++			NR_CURSEG_TYPE, F2FS_OPTION(sbi).root_reserved_blocks,
++			sbi->current_reserved_blocks, BLKS_PER_SEC(sbi));
++	/* Whole empty sections are selected once. No pending deletion credited. */
++	for (sec = 0; sec < MAIN_SECS(sbi) && spare; sec++) {
++		seg = GET_SEG_FROM_SEC(sbi, sec);
++		if (test_bit(sec, FREE_I(sbi)->free_secmap) ||
++				test_bit(seg, e->admitted))
++			continue;
++		envelope_mark_section(sbi, seg);
++		spare--;
++	}
++	if (spare) {
++		err = -ENOSPC;
++		goto fail;
++	}
++	blocks = (u64)bitmap_weight(e->admitted, MAIN_SEGS(sbi)) * BLKS_PER_SEG(sbi);
++	e->user_limit = f2fs_envelope_limit(sbi->user_block_count, blocks,
++			(u64)overprovision_segments(sbi) * BLKS_PER_SEG(sbi));
++	retained = (u64)sbi->total_valid_block_count + sbi->current_reserved_blocks +
++			F2FS_OPTION(sbi).root_reserved_blocks;
++	if (e->user_limit <= retained) {
++		err = -ENOSPC;
++		goto fail;
++	}
++	for_each_set_bit(seg, e->admitted, MAIN_SEGS(sbi))
++		bitmap_set(e->selected, START_BLOCK(sbi, seg) / e->chunk_blocks,
++				BLKS_PER_SEG(sbi) / e->chunk_blocks);
++	for (i = 0; i < MAIN_BLKADDR(sbi) / e->chunk_blocks; i++) {
++		err = envelope_metadata_prepare(sbi, i);
++		if (err)
++			goto fail;
++		cond_resched();
++	}
++	for (first = 0; first < e->chunks; first = end) {
++		bool existing;
++
++		first = find_next_bit(e->selected, e->chunks, first);
++		if (first == e->chunks)
++			break;
++		existing = test_bit(first, e->required);
++		end = first + 1;
++		while (end < e->chunks && end - first < 64 &&
++				test_bit(end, e->selected) &&
++				test_bit(end, e->required) == existing)
++			end++;
++		err = envelope_prepare(sbi, first, end - first, existing);
++		if (err)
++			goto fail;
++		cond_resched();
++	}
++	err = blkdev_issue_flush(sbi->sb->s_bdev);
++	if (err)
++		goto fail;
++	bitmap_copy(e->alloc_segmap, FREE_I(sbi)->free_segmap, MAIN_SEGS(sbi));
++	bitmap_copy(e->alloc_secmap, FREE_I(sbi)->free_secmap, MAIN_SECS(sbi));
++	for (seg = 0; seg < MAIN_SEGS(sbi); seg++)
++		if (!test_bit(seg, e->admitted))
++			set_bit(seg, e->alloc_segmap);
++	for (sec = 0; sec < MAIN_SECS(sbi); sec++) {
++		seg = GET_SEG_FROM_SEC(sbi, sec);
++		if (!test_bit(seg, e->admitted))
++			set_bit(sec, e->alloc_secmap);
++	}
++	e->free_segments = MAIN_SEGS(sbi) - bitmap_weight(e->alloc_segmap, MAIN_SEGS(sbi));
++	e->free_sections = MAIN_SECS(sbi) - bitmap_weight(e->alloc_secmap, MAIN_SECS(sbi));
++	e->active = true;
++	f2fs_info(sbi, "static backing envelope user=%u segments=%u free=%u",
++			e->user_limit, bitmap_weight(e->admitted, MAIN_SEGS(sbi)),
++			e->free_segments);
++	return 0;
++fail:
++	f2fs_backing_destroy(sbi);
++	return err;
++}
+--- a/fs/f2fs/checkpoint.c
++++ b/fs/f2fs/checkpoint.c
+@@ -1492,7 +1492,8 @@
+ 
+ 	/* start to update checkpoint, cp ver is already updated previously */
+ 	ckpt->elapsed_time = cpu_to_le64(get_mtime(sbi, true));
+-	ckpt->free_segment_count = cpu_to_le32(free_segments(sbi));
++	/* Persist true SIT free count, never the runtime admitted subset. */
++	ckpt->free_segment_count = cpu_to_le32(FREE_I(sbi)->free_segments);
+ 	for (i = 0; i < NR_CURSEG_NODE_TYPE; i++) {
+ 		struct curseg_info *curseg = CURSEG_I(sbi, i + CURSEG_HOT_NODE);
+ 
+--- a/fs/f2fs/f2fs.h
++++ b/fs/f2fs/f2fs.h
+@@ -1597,6 +1597,8 @@
+ 	struct inode *node_inode;		/* cache node blocks */
+ 
+ 	/* for segment-related operations */
++	struct f2fs_backing_envelope *backing_envelope;
++	bool backing_readonly;
+ 	struct f2fs_sm_info *sm_info;		/* segment manager */
+ 
+ 	/* for bio operations */
+@@ -2382,16 +2384,34 @@
+ 	return false;
+ }
+ 
++/* Static lab backing envelope: original geometry is never changed. */
++bool f2fs_backing_active(struct f2fs_sb_info *sbi);
++bool f2fs_backing_admitted(struct f2fs_sb_info *sbi, unsigned int segno);
++void f2fs_backing_mount_probe(struct f2fs_sb_info *sbi);
++block_t f2fs_effective_user_blocks(struct f2fs_sb_info *sbi);
++unsigned long *f2fs_backing_segmap(struct f2fs_sb_info *sbi);
++unsigned long *f2fs_backing_secmap(struct f2fs_sb_info *sbi);
++unsigned int f2fs_backing_free_segments(struct f2fs_sb_info *sbi);
++unsigned int f2fs_backing_free_sections(struct f2fs_sb_info *sbi);
++void f2fs_backing_map_changed(struct f2fs_sb_info *sbi, unsigned int segno);
++void f2fs_backing_mark_block(struct f2fs_sb_info *sbi, block_t addr);
++int f2fs_backing_recovery_scan(struct f2fs_sb_info *sbi);
++int f2fs_backing_bootstrap(struct f2fs_sb_info *sbi);
++void f2fs_backing_destroy(struct f2fs_sb_info *sbi);
++
+ static inline unsigned int get_available_block_count(struct f2fs_sb_info *sbi,
+ 						struct inode *inode, bool cap)
+ {
+ 	block_t avail_user_block_count;
+ 
+-	avail_user_block_count = sbi->user_block_count -
+-					sbi->current_reserved_blocks;
++	avail_user_block_count = f2fs_effective_user_blocks(sbi);
++	avail_user_block_count = avail_user_block_count > sbi->current_reserved_blocks ?
++		avail_user_block_count - sbi->current_reserved_blocks : 0;
+ 
+ 	if (test_opt(sbi, RESERVE_ROOT) && !__allow_reserved_root(sbi, inode, cap))
+-		avail_user_block_count -= F2FS_OPTION(sbi).root_reserved_blocks;
++		avail_user_block_count = avail_user_block_count >
++			F2FS_OPTION(sbi).root_reserved_blocks ? avail_user_block_count -
++			F2FS_OPTION(sbi).root_reserved_blocks : 0;
+ 
+ 	if (unlikely(is_sbi_flag_set(sbi, SBI_CP_DISABLED))) {
+ 		if (avail_user_block_count > sbi->unusable_block_count)
+@@ -4675,6 +4695,9 @@
+ {
+ 	int i;
+ 
++	if (sbi->backing_readonly)
++		return true;
++
+ 	if (!f2fs_is_multi_device(sbi))
+ 		return bdev_read_only(sbi->sb->s_bdev);
+ 
+--- a/fs/f2fs/gc.c
++++ b/fs/f2fs/gc.c
+@@ -2227,6 +2227,8 @@
+ 	int err = 0;
+ 	__u32 rem;
+ 
++	if (f2fs_backing_active(sbi))
++		return -EOPNOTSUPP;
+ 	old_block_count = le64_to_cpu(F2FS_RAW_SUPER(sbi)->block_count);
+ 	if (block_count > old_block_count)
+ 		return -EINVAL;
+--- a/fs/f2fs/recovery.c
++++ b/fs/f2fs/recovery.c
+@@ -54,7 +54,7 @@
+ {
+ 	s64 nalloc = percpu_counter_sum_positive(&sbi->alloc_valid_block_count);
+ 
+-	if (sbi->last_valid_block_count + nalloc > sbi->user_block_count)
++	if (sbi->last_valid_block_count + nalloc > f2fs_effective_user_blocks(sbi))
+ 		return false;
+ 	if (NM_I(sbi)->max_rf_node_blocks &&
+ 		percpu_counter_sum_positive(&sbi->rf_node_block_count) >=
+@@ -404,6 +404,66 @@
+ 	return 0;
+ }
+ 
++/* Read-only preflight inside recovery.c, reusing its exact chain validation.
++ * Conservatively includes references of every recoverable dnode, including
++ * entries later excluded by the fsync inode list. No iget/quota/dirty effects.
++ */
++int f2fs_backing_recovery_scan(struct f2fs_sb_info *sbi)
++{
++	struct curseg_info *curseg = CURSEG_I(sbi, CURSEG_WARM_NODE);
++	block_t addr = NEXT_FREE_BLKADDR(sbi, curseg), fast = addr;
++	bool detecting = true;
++	int err = 0;
++
++	while (f2fs_is_valid_blkaddr(sbi, addr, META_POR)) {
++		struct page *page = f2fs_get_tmp_page(sbi, addr);
++		struct f2fs_node *node;
++		__le32 *slots;
++		unsigned int base = 0, count, xattr = 0, i;
++
++		if (IS_ERR(page))
++			return PTR_ERR(page);
++		if (!is_recoverable_dnode(page)) {
++			f2fs_put_page(page, 1);
++			break;
++		}
++		f2fs_backing_mark_block(sbi, addr);
++		node = F2FS_NODE(page);
++		if (IS_INODE(page)) {
++			struct f2fs_inode *ri = &node->i;
++
++			if (ri->i_inline & (F2FS_INLINE_DATA | F2FS_INLINE_DENTRY))
++				goto next;
++			base = offset_in_addr(ri);
++			if (f2fs_sb_has_flexible_inline_xattr(sbi))
++				xattr = le16_to_cpu(ri->i_inline_xattr_size);
++			else if (ri->i_inline & F2FS_INLINE_XATTR)
++				xattr = DEFAULT_INLINE_XATTR_ADDRS;
++			if (base + xattr > DEF_ADDRS_PER_INODE) {
++				f2fs_put_page(page, 1);
++				return -EFSCORRUPTED;
++			}
++			slots = ri->i_addr + base;
++			count = DEF_ADDRS_PER_INODE - base - xattr;
++		} else {
++			if (f2fs_has_xattr_block(ofs_of_node(page)))
++				goto next;
++			slots = node->dn.addr;
++			count = DEF_ADDRS_PER_BLOCK;
++		}
++		for (i = 0; i < count; i++)
++			f2fs_backing_mark_block(sbi, le32_to_cpu(slots[i]));
++next:
++		addr = next_blkaddr_of_node(page);
++		f2fs_put_page(page, 1);
++		err = sanity_check_node_chain(sbi, addr, &fast, &detecting);
++		if (err)
++			break;
++		cond_resched();
++	}
++	return err;
++}
++
+ static int find_fsync_dnodes(struct f2fs_sb_info *sbi, struct list_head *head,
+ 				bool check_only)
+ {
+--- a/fs/f2fs/segment.c
++++ b/fs/f2fs/segment.c
+@@ -2760,7 +2760,7 @@
+ 	}
+ 
+ 	if (!new_sec && ((*newseg + 1) % SEGS_PER_SEC(sbi))) {
+-		segno = find_next_zero_bit(free_i->free_segmap,
++		segno = find_next_zero_bit(f2fs_backing_segmap(sbi),
+ 			GET_SEG_FROM_SEC(sbi, hint + 1), *newseg + 1);
+ 		if (segno < GET_SEG_FROM_SEC(sbi, hint + 1))
+ 			goto got_it;
+@@ -2782,16 +2782,16 @@
+ #endif
+ 
+ find_other_zone:
+-	secno = find_next_zero_bit(free_i->free_secmap, MAIN_SECS(sbi), hint);
++	secno = find_next_zero_bit(f2fs_backing_secmap(sbi), MAIN_SECS(sbi), hint);
+ 
+ #ifdef CONFIG_BLK_DEV_ZONED
+ 	if (secno >= MAIN_SECS(sbi) && f2fs_sb_has_blkzoned(sbi)) {
+ 		/* Write only to sequential zones */
+ 		if (sbi->blkzone_alloc_policy == BLKZONE_ALLOC_ONLY_SEQ) {
+ 			hint = GET_SEC_FROM_SEG(sbi, sbi->first_zoned_segno);
+-			secno = find_next_zero_bit(free_i->free_secmap, MAIN_SECS(sbi), hint);
++			secno = find_next_zero_bit(f2fs_backing_secmap(sbi), MAIN_SECS(sbi), hint);
+ 		} else
+-			secno = find_first_zero_bit(free_i->free_secmap,
++			secno = find_first_zero_bit(f2fs_backing_secmap(sbi),
+ 								MAIN_SECS(sbi));
+ 		if (secno >= MAIN_SECS(sbi)) {
+ 			ret = -ENOSPC;
+@@ -2802,7 +2802,7 @@
+ #endif
+ 
+ 	if (secno >= MAIN_SECS(sbi)) {
+-		secno = find_first_zero_bit(free_i->free_secmap,
++		secno = find_first_zero_bit(f2fs_backing_secmap(sbi),
+ 							MAIN_SECS(sbi));
+ 		if (secno >= MAIN_SECS(sbi)) {
+ 			ret = -ENOSPC;
+@@ -2835,7 +2835,7 @@
+ 	}
+ got_it:
+ 	/* set it as dirty segment in free segmap */
+-	f2fs_bug_on(sbi, test_bit(segno, free_i->free_segmap));
++	f2fs_bug_on(sbi, test_bit(segno, f2fs_backing_segmap(sbi)));
+ 
+ 	/* no free section in conventional zone */
+ 	if (new_sec && pinning &&
+@@ -3001,6 +3001,11 @@
+ 	if (curseg->inited)
+ 		write_sum_page(sbi, curseg->sum_blk, GET_SUM_BLOCK(sbi, curseg->segno));
+ 
++	/* Domain escape is a consistency bug, never a late capacity wait. */
++	if (!f2fs_backing_admitted(sbi, new_segno)) {
++		set_sbi_flag(sbi, SBI_NEED_FSCK);
++		return -EFSCORRUPTED;
++	}
+ 	__set_test_and_inuse(sbi, new_segno);
+ 
+ 	mutex_lock(&dirty_i->seglist_lock);
+@@ -3746,6 +3751,11 @@
+ 		sanity_check_seg_type(sbi, se->type);
+ 		f2fs_bug_on(sbi, IS_NODESEG(se->type));
+ 	}
++	if (!f2fs_backing_admitted(sbi, curseg->segno)) {
++		set_sbi_flag(sbi, SBI_NEED_FSCK);
++		ret = -EFSCORRUPTED;
++		goto out_err;
++	}
+ 	*new_blkaddr = NEXT_FREE_BLKADDR(sbi, curseg);
+ 
+ 	f2fs_bug_on(sbi, curseg->next_blkoff >= BLKS_PER_SEG(sbi));
+@@ -5775,6 +5785,7 @@
+ 		return;
+ 	f2fs_destroy_flush_cmd_control(sbi, true);
+ 	destroy_discard_cmd_control(sbi);
++	f2fs_backing_destroy(sbi);
+ 	destroy_dirty_segmap(sbi);
+ 	destroy_curseg(sbi);
+ 	destroy_free_segmap(sbi);
+--- a/fs/f2fs/segment.h
++++ b/fs/f2fs/segment.h
+@@ -440,6 +440,7 @@
+ 		clear_bit(secno, free_i->free_secmap);
+ 		free_i->free_sections++;
+ 	}
++	f2fs_backing_map_changed(sbi, segno);
+ 	spin_unlock(&free_i->segmap_lock);
+ }
+ 
+@@ -453,6 +454,7 @@
+ 	free_i->free_segments--;
+ 	if (!test_and_set_bit(secno, free_i->free_secmap))
+ 		free_i->free_sections--;
++	f2fs_backing_map_changed(sbi, segno);
+ }
+ 
+ static inline void __set_test_and_free(struct f2fs_sb_info *sbi,
+@@ -492,6 +494,7 @@
+ 		sbi->next_victim_seg[FG_GC] = NULL_SEGNO;
+ 
+ unlock_out:
++	f2fs_backing_map_changed(sbi, segno);
+ 	spin_unlock(&free_i->segmap_lock);
+ }
+ 
+@@ -507,6 +510,7 @@
+ 		if (!test_and_set_bit(secno, free_i->free_secmap))
+ 			free_i->free_sections--;
+ 	}
++	f2fs_backing_map_changed(sbi, segno);
+ 	spin_unlock(&free_i->segmap_lock);
+ }
+ 
+@@ -530,7 +534,7 @@
+ 
+ static inline unsigned int free_segments(struct f2fs_sb_info *sbi)
+ {
+-	return FREE_I(sbi)->free_segments;
++	return f2fs_backing_free_segments(sbi);
+ }
+ 
+ static inline unsigned int reserved_segments(struct f2fs_sb_info *sbi)
+@@ -540,7 +544,7 @@
+ 
+ static inline unsigned int free_sections(struct f2fs_sb_info *sbi)
+ {
+-	return FREE_I(sbi)->free_sections;
++	return f2fs_backing_free_sections(sbi);
+ }
+ 
+ static inline unsigned int prefree_segments(struct f2fs_sb_info *sbi)
+@@ -669,7 +673,8 @@
+ 	spin_lock(&sbi->stat_lock);
+ 
+ 	avail_user_block_count = get_available_block_count(sbi, NULL, true);
+-	total_free_blocks = avail_user_block_count - (unsigned int)valid_user_blocks(sbi);
++	total_free_blocks = avail_user_block_count > valid_user_blocks(sbi) ?
++		avail_user_block_count - (unsigned int)valid_user_blocks(sbi) : 0;
+ 
+ 	spin_unlock(&sbi->stat_lock);
+ 
+@@ -696,7 +701,7 @@
+ static inline int utilization(struct f2fs_sb_info *sbi)
+ {
+ 	return div_u64((u64)valid_user_blocks(sbi) * 100,
+-					sbi->user_block_count);
++					max_t(block_t, 1, f2fs_effective_user_blocks(sbi)));
+ }
+ 
+ /*
+--- a/fs/f2fs/super.c
++++ b/fs/f2fs/super.c
+@@ -1919,11 +1919,13 @@
+ 	spin_lock(&sbi->stat_lock);
+ 	if (sbi->carve_out)
+ 		buf->f_blocks -= sbi->current_reserved_blocks;
+-	user_block_count = sbi->user_block_count;
++	user_block_count = f2fs_effective_user_blocks(sbi);
+ 	total_valid_node_count = valid_node_count(sbi);
+ 	avail_node_count = sbi->total_node_count - F2FS_RESERVED_NODE_NUM;
+-	buf->f_bfree = user_block_count - valid_user_blocks(sbi) -
+-						sbi->current_reserved_blocks;
++	buf->f_bfree = user_block_count > valid_user_blocks(sbi) ?
++		user_block_count - valid_user_blocks(sbi) : 0;
++	buf->f_bfree = buf->f_bfree > sbi->current_reserved_blocks ?
++		buf->f_bfree - sbi->current_reserved_blocks : 0;
+ 
+ 	if (unlikely(buf->f_bfree <= sbi->unusable_block_count))
+ 		buf->f_bfree = 0;
+@@ -2307,6 +2309,8 @@
+ 	int ret;
+ 	block_t unusable;
+ 
++	if (f2fs_backing_active(sbi))
++		return -EOPNOTSUPP;
+ 	if (s_flags & SB_RDONLY) {
+ 		f2fs_err(sbi, "checkpoint=disable on readonly fs");
+ 		return -EINVAL;
+@@ -2470,6 +2474,10 @@
+ #ifdef CONFIG_QUOTA
+ 	int i, j;
+ #endif
++
++	/* Static experiment cannot safely change its capacity/mode contract. */
++	if (f2fs_backing_active(sbi) || sbi->backing_readonly)
++		return -EOPNOTSUPP;
+ 
+ 	/*
+ 	 * Save the old mount options in case we
+@@ -4634,6 +4642,7 @@
+ 		return -ENOMEM;
+ 
+ 	sbi->sb = sb;
++	f2fs_backing_mount_probe(sbi);
+ 
+ 	/* initialize locks within allocated memory */
+ 	init_f2fs_rwsem(&sbi->gc_lock);
+@@ -4851,6 +4860,13 @@
+ 	if (err) {
+ 		f2fs_err(sbi, "Failed to initialize F2FS node manager (%d)",
+ 			 err);
++		goto free_nm;
++	}
++
++	/* Before iget/quota/orphan/fsync recovery can create dirty writes. */
++	err = f2fs_backing_bootstrap(sbi);
++	if (err) {
++		f2fs_err(sbi, "Cannot prepare static backing envelope: %d", err);
+ 		goto free_nm;
+ 	}
+ 

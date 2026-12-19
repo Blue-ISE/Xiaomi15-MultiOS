@@ -1,0 +1,213 @@
+--- a/drivers/md/dm-thin.c
++++ b/drivers/md/dm-thin.c
+@@ -288,6 +288,7 @@
+ };
+ 
+ static void metadata_operation_failed(struct pool *pool, const char *op, int r);
++static int ensure_metadata_space_for_mapping(struct pool *pool);
+ 
+ static enum pool_mode get_pool_mode(struct pool *pool)
+ {
+@@ -1009,6 +1010,12 @@
+ 	 * Any I/O for this block arriving after this point will get
+ 	 * remapped to it directly.
+ 	 */
++	r = ensure_metadata_space_for_mapping(pool);
++	if (r) {
++		cell_error(pool, m->cell);
++		goto out;
++	}
++
+ 	r = dm_thin_insert_block(tc->td, m->virt_begin, m->data_block);
+ 	if (r) {
+ 		metadata_operation_failed(pool, "dm_thin_insert_block", r);
+@@ -1064,9 +1071,13 @@
+ 	int r;
+ 	struct thin_c *tc = m->tc;
+ 
+-	r = dm_thin_remove_range(tc->td, m->cell->key.block_begin, m->cell->key.block_end);
++	r = ensure_metadata_space_for_mapping(tc->pool);
++	if (!r) {
++		r = dm_thin_remove_range(tc->td, m->cell->key.block_begin, m->cell->key.block_end);
++		if (r)
++			metadata_operation_failed(tc->pool, "dm_thin_remove_range", r);
++	}
+ 	if (r) {
+-		metadata_operation_failed(tc->pool, "dm_thin_remove_range", r);
+ 		bio_io_error(m->bio);
+ 	} else
+ 		bio_endio(m->bio);
+@@ -1499,6 +1510,41 @@
+ 		check_for_data_space(pool);
+ 	}
+ 
++	return r;
++}
++
++/* Prepared work may outlive the allocation-time reserve check.
++ * This helper owns query failures; commit() owns its own abort/mode change.
++ * The prepared callers only fail their I/O on a nonzero result.
++ */
++static int ensure_metadata_space_for_mapping(struct pool *pool)
++{
++	int r;
++	dm_block_t nr_free;
++
++	if (get_pool_mode(pool) >= PM_OUT_OF_METADATA_SPACE)
++		return -EINVAL;
++
++	r = dm_pool_get_free_metadata_block_count(pool->pmd, &nr_free);
++	if (r)
++		goto bad_query;
++	if (nr_free)
++		return 0;
++
++	r = commit(pool);
++	if (r)
++		return r;
++	if (get_pool_mode(pool) >= PM_OUT_OF_METADATA_SPACE)
++		return -ENOSPC;
++
++	r = dm_pool_get_free_metadata_block_count(pool->pmd, &nr_free);
++	if (r)
++		goto bad_query;
++
++	return nr_free ? 0 : -ENOSPC;
++
++bad_query:
++	metadata_operation_failed(pool, "dm_pool_get_free_metadata_block_count", r);
+ 	return r;
+ }
+ 
+--- a/drivers/md/persistent-data/dm-transaction-manager.c
++++ b/drivers/md/persistent-data/dm-transaction-manager.c
+@@ -89,6 +89,8 @@
+ 
+ struct dm_transaction_manager {
+ 	int is_clone;
++	/* Void reference callbacks may discard a shadow allocation error. */
++	int shadow_error;
+ 	struct dm_transaction_manager *real;
+ 
+ 	struct dm_block_manager *bm;
+@@ -119,23 +121,16 @@
+ 	return r;
+ }
+ 
+-/*
+- * This can silently fail if there's no memory.  We're ok with this since
+- * creating redundant shadows causes no harm.
+- */
+-static void insert_shadow(struct dm_transaction_manager *tm, dm_block_t b)
+-{
+-	unsigned int bucket;
+-	struct shadow_info *si;
+-
+-	si = kmalloc(sizeof(*si), GFP_NOIO);
+-	if (si) {
+-		si->where = b;
+-		bucket = dm_hash_block(b, DM_HASH_MASK);
+-		spin_lock(&tm->lock);
+-		hlist_add_head(&si->hlist, tm->buckets + bucket);
+-		spin_unlock(&tm->lock);
+-	}
++/* Allocate the entry before metadata changes; registration must not fail. */
++static void insert_shadow(struct dm_transaction_manager *tm, dm_block_t b,
++			  struct shadow_info *si)
++{
++	unsigned int bucket = dm_hash_block(b, DM_HASH_MASK);
++
++	si->where = b;
++	spin_lock(&tm->lock);
++	hlist_add_head(&si->hlist, tm->buckets + bucket);
++	spin_unlock(&tm->lock);
+ }
+ 
+ static void wipe_shadow_table(struct dm_transaction_manager *tm)
+@@ -170,6 +165,7 @@
+ 		return ERR_PTR(-ENOMEM);
+ 
+ 	tm->is_clone = 0;
++	tm->shadow_error = 0;
+ 	tm->real = NULL;
+ 	tm->bm = bm;
+ 	tm->sm = sm;
+@@ -216,6 +212,9 @@
+ 	if (tm->is_clone)
+ 		return -EWOULDBLOCK;
+ 
++	if (tm->shadow_error)
++		return tm->shadow_error;
++
+ 	r = dm_sm_commit(tm->sm);
+ 	if (r < 0)
+ 		return r;
+@@ -242,17 +241,27 @@
+ {
+ 	int r;
+ 	dm_block_t new_block;
++	struct shadow_info *si;
+ 
+ 	if (tm->is_clone)
+ 		return -EWOULDBLOCK;
+ 
++	si = kmalloc(sizeof(*si), GFP_NOIO);
++	if (!si) {
++		tm->shadow_error = -ENOMEM;
++		return -ENOMEM;
++	}
++
+ 	r = dm_sm_new_block(tm->sm, &new_block);
+-	if (r < 0)
+-		return r;
++	if (r < 0) {
++		kfree(si);
++		return r;
++	}
+ 
+ 	r = dm_bm_write_lock_zero(tm->bm, new_block, v, result);
+ 	if (r < 0) {
+ 		dm_sm_dec_block(tm->sm, new_block);
++		kfree(si);
+ 		return r;
+ 	}
+ 
+@@ -260,7 +269,7 @@
+ 	 * New blocks count as shadows in that they don't need to be
+ 	 * shadowed again.
+ 	 */
+-	insert_shadow(tm, new_block);
++	insert_shadow(tm, new_block, si);
+ 
+ 	return 0;
+ }
+@@ -310,6 +319,7 @@
+ 		       int *inc_children)
+ {
+ 	int r;
++	struct shadow_info *si;
+ 
+ 	if (tm->is_clone)
+ 		return -EWOULDBLOCK;
+@@ -321,10 +331,18 @@
+ 	if (is_shadow(tm, orig) && !*inc_children)
+ 		return dm_bm_write_lock(tm->bm, orig, v, result);
+ 
++	si = kmalloc(sizeof(*si), GFP_NOIO);
++	if (!si) {
++		tm->shadow_error = -ENOMEM;
++		return -ENOMEM;
++	}
++
+ 	r = __shadow_block(tm, orig, v, result);
+-	if (r < 0)
+-		return r;
+-	insert_shadow(tm, dm_block_location(*result));
++	if (r < 0) {
++		kfree(si);
++		return r;
++	}
++	insert_shadow(tm, dm_block_location(*result), si);
+ 
+ 	return r;
+ }

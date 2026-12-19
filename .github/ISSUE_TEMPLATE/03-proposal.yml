@@ -1,0 +1,44 @@
+name: 功能建议
+description: 讨论新的使用场景、方案和验证方法。
+title: "[建议] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这里是公开讨论区。安全问题请走 SECURITY.md 中的私密渠道。
+        请只填脱敏信息，不要上传原始日志、账号、序列号、分区表、密钥或镜像。
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 使用场景
+      description: 现在遇到什么限制，影响谁？
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: 期望的变化
+      description: 描述理想行为，指出影响的组件或分支。
+    validations:
+      required: true
+  - type: textarea
+    id: criteria
+    attributes:
+      label: 如何验收
+      description: 给出可观察的成功条件，以及失败时应保留的行为。
+    validations:
+      required: true
+  - type: textarea
+    id: risks
+    attributes:
+      label: 风险、其他方案和参考项目
+      description: 有公开的上游实现时可给出链接和版本。
+    validations:
+      required: false
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 公开前确认
+      options:
+        - label: 已检查内容和附件，不含个人信息、设备唯一标识、敏感数据或未公开的安全问题。
+          required: true

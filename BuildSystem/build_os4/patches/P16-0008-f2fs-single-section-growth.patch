@@ -1,0 +1,828 @@
+--- a/fs/f2fs/backing-envelope.c
++++ b/fs/f2fs/backing-envelope.c
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-/* Static lab envelope. Runtime extension/reclamation is deliberately absent.
++/* Lab envelope with one asynchronous growth transaction per mount.
+  * The caller must exclude DM reconfiguration for the entire mount lifetime.
+  */
+ #include <linux/blkdev.h>
+@@ -9,9 +9,12 @@
+ #include "f2fs.h"
+ #include "segment.h"
+ #include "backing-envelope-core.h"
++#include "f2fs_backing_growth_core.h"
++#include <linux/workqueue.h>
+ 
+ struct envelope_lease {
+ 	struct list_head list;
++	unsigned int first, nr, owner_section;
+ 	struct dm_thin_backing_lease *lease;
+ };
+ 
+@@ -22,7 +25,38 @@
+ 	unsigned int chunk_blocks, chunks, free_segments, free_sections;
+ 	block_t user_limit;
+ 	bool active;
++	struct f2fs_sb_info *sbi;
++	struct envelope_lease *reference;
++	struct f2fs_growth_state growth;
++	struct work_struct growth_work;
++	u64 admitted_blocks, growth_watermark;
++	unsigned int cursor;
++	bool backoff;
++	unsigned long retry_after;
+ };
++
++struct growth_io {
++	struct list_head leases;
++	struct f2fs_growth_range range;
++	unsigned int section, thin_id;
++	unsigned long long token;
++	block_t new_limit;
++	int cleanup;
++};
++
++static void growth_worker(struct work_struct *work);
++static void growth_queue_locked(struct f2fs_backing_envelope *e);
++static bool growth_live(struct f2fs_sb_info *sbi, struct growth_io *tx);
++
++static bool growth_query_matches(struct f2fs_backing_envelope *e,
++		const struct growth_io *tx, const struct dm_thin_backing_stats *stats,
++		unsigned int first, unsigned int nr)
++{
++	return stats->thin_id == tx->thin_id &&
++		stats->chunk_sectors == SECTOR_FROM_BLOCK(e->chunk_blocks) &&
++		stats->begin == first && stats->end == (u64)first + nr &&
++		stats->mapped == nr && stats->pinned == nr && stats->created <= nr;
++}
+ 
+ /* Called immediately after sbi->sb is set, before raw-super/SIT/inode reads
+  * can record errors on disk. The query has no writes or leases and requires
+@@ -47,7 +81,7 @@
+ 
+ block_t f2fs_effective_user_blocks(struct f2fs_sb_info *sbi)
+ {
+-	return f2fs_backing_active(sbi) ? sbi->backing_envelope->user_limit :
++	return f2fs_backing_active(sbi) ? smp_load_acquire(&sbi->backing_envelope->user_limit) :
+ 			sbi->user_block_count;
+ }
+ 
+@@ -65,13 +99,13 @@
+ 
+ unsigned int f2fs_backing_free_segments(struct f2fs_sb_info *sbi)
+ {
+-	return f2fs_backing_active(sbi) ? sbi->backing_envelope->free_segments :
++	return f2fs_backing_active(sbi) ? READ_ONCE(sbi->backing_envelope->free_segments) :
+ 			FREE_I(sbi)->free_segments;
+ }
+ 
+ unsigned int f2fs_backing_free_sections(struct f2fs_sb_info *sbi)
+ {
+-	return f2fs_backing_active(sbi) ? sbi->backing_envelope->free_sections :
++	return f2fs_backing_active(sbi) ? READ_ONCE(sbi->backing_envelope->free_sections) :
+ 			FREE_I(sbi)->free_sections;
+ }
+ 
+@@ -86,15 +120,17 @@
+ 
+ 	if (!f2fs_backing_active(sbi))
+ 		return;
++	if (test_bit(segno, FREE_I(sbi)->free_segmap))
++		f2fs_growth_inuse(&e->growth, sec);
+ 	used = !test_bit(segno, e->admitted) ||
+ 		test_bit(segno, FREE_I(sbi)->free_segmap);
+ 	if (used != test_bit(segno, e->alloc_segmap)) {
+ 		if (used) {
+ 			set_bit(segno, e->alloc_segmap);
+-			e->free_segments--;
++			WRITE_ONCE(e->free_segments, e->free_segments - 1);
+ 		} else {
+ 			clear_bit(segno, e->alloc_segmap);
+-			e->free_segments++;
++			WRITE_ONCE(e->free_segments, e->free_segments + 1);
+ 		}
+ 	}
+ 	start = GET_SEG_FROM_SEC(sbi, sec);
+@@ -105,10 +141,10 @@
+ 	if (used != test_bit(sec, e->alloc_secmap)) {
+ 		if (used) {
+ 			set_bit(sec, e->alloc_secmap);
+-			e->free_sections--;
++			WRITE_ONCE(e->free_sections, e->free_sections - 1);
+ 		} else {
+ 			clear_bit(sec, e->alloc_secmap);
+-			e->free_sections++;
++			WRITE_ONCE(e->free_sections, e->free_sections + 1);
+ 		}
+ 	}
+ }
+@@ -175,7 +211,7 @@
+ }
+ 
+ static int envelope_prepare(struct f2fs_sb_info *sbi, unsigned int first,
+-		unsigned int nr, bool existing)
++		unsigned int nr, bool existing, struct growth_io *tx)
+ {
+ 	struct f2fs_backing_envelope *e = sbi->backing_envelope;
+ 	struct dm_thin_backing_stats stats;
+@@ -195,11 +231,17 @@
+ 		return err;
+ 	}
+ 	/* Publish to the cleanup list immediately; initialization can fail. */
+-	list_add_tail(&item->list, &e->leases);
++	item->first = first;
++	item->nr = nr;
++	item->owner_section = tx ? tx->section : NULL_SECNO;
++	list_add_tail(&item->list, tx ? &tx->leases : &e->leases);
+ 	err = dm_thin_backing_query(item->lease, &stats);
+ 	if (err)
+ 		return err;
+-	if (stats.mapped != nr || stats.pinned != nr)
++	if (tx && !growth_live(sbi, tx))
++		return -ECANCELED;
++	if ((tx && !growth_query_matches(e, tx, &stats, first, nr)) ||
++			stats.mapped != nr || stats.pinned != nr)
+ 		return -ESTALE;
+ 	if (f2fs_envelope_chunk_policy(stats.created, existing, false) ==
+ 			F2FS_ENVELOPE_REJECT_MISSING)
+@@ -216,15 +258,24 @@
+ 		struct dm_thin_backing_lease *one;
+ 		int release_err;
+ 
++		if (tx && !growth_live(sbi, tx))
++			return -ECANCELED;
++
+ 		err = dm_thin_backing_prepare_pin(sbi->sb->s_bdev->bd_dev,
+ 				(sector_t)(first + i) * chunk, chunk, &one);
+ 		if (err)
+ 			return err;
+ 		err = dm_thin_backing_query(one, &stats);
++		if (!err && tx && !growth_query_matches(e, tx, &stats, first + i, 1))
++			err = -ESTALE;
++		if (!err && tx && !growth_live(sbi, tx))
++			err = -ECANCELED;
+ 		if (!err && stats.created)
+ 			err = envelope_plaintext_zero(sbi,
+ 					(sector_t)(first + i) * chunk, chunk);
+ 		release_err = dm_thin_backing_release(one, true);
++		if (release_err && tx && !tx->cleanup)
++			tx->cleanup = release_err;
+ 		if (err || release_err)
+ 			return err ?: release_err;
+ 	}
+@@ -298,6 +349,9 @@
+ 		kfree(item);
+ 		goto free_pages;
+ 	}
++	item->first = chunk;
++	item->nr = 1;
++	item->owner_section = NULL_SECNO;
+ 	list_add_tail(&item->list, &e->leases);
+ 	err = dm_thin_backing_query(item->lease, &stats);
+ 	if (!err && (stats.mapped != 1 || stats.pinned != 1))
+@@ -370,6 +424,8 @@
+ 	e = kzalloc(sizeof(*e), GFP_KERNEL);
+ 	if (!e)
+ 		return -ENOMEM;
++	e->sbi = sbi;
++	INIT_WORK(&e->growth_work, growth_worker);
+ 	INIT_LIST_HEAD(&e->leases);
+ 	sbi->backing_envelope = e;
+ 	e->chunk_blocks = capacity.chunk_sectors >> F2FS_LOG_SECTORS_PER_BLOCK;
+@@ -410,6 +466,7 @@
+ 	spare = f2fs_envelope_spare_sections(reserved_sections(sbi),
+ 			NR_CURSEG_TYPE, F2FS_OPTION(sbi).root_reserved_blocks,
+ 			sbi->current_reserved_blocks, BLKS_PER_SEC(sbi));
++	e->growth_watermark = spare;
+ 	/* Whole empty sections are selected once. No pending deletion credited. */
+ 	for (sec = 0; sec < MAIN_SECS(sbi) && spare; sec++) {
+ 		seg = GET_SEG_FROM_SEC(sbi, sec);
+@@ -424,6 +481,7 @@
+ 		goto fail;
+ 	}
+ 	blocks = (u64)bitmap_weight(e->admitted, MAIN_SEGS(sbi)) * BLKS_PER_SEG(sbi);
++	e->admitted_blocks = blocks;
+ 	e->user_limit = f2fs_envelope_limit(sbi->user_block_count, blocks,
+ 			(u64)overprovision_segments(sbi) * BLKS_PER_SEG(sbi));
+ 	retained = (u64)sbi->total_valid_block_count + sbi->current_reserved_blocks +
+@@ -453,7 +511,7 @@
+ 				test_bit(end, e->selected) &&
+ 				test_bit(end, e->required) == existing)
+ 			end++;
+-		err = envelope_prepare(sbi, first, end - first, existing);
++		err = envelope_prepare(sbi, first, end - first, existing, NULL);
+ 		if (err)
+ 			goto fail;
+ 		cond_resched();
+@@ -473,6 +531,7 @@
+ 	}
+ 	e->free_segments = MAIN_SEGS(sbi) - bitmap_weight(e->alloc_segmap, MAIN_SEGS(sbi));
+ 	e->free_sections = MAIN_SECS(sbi) - bitmap_weight(e->alloc_secmap, MAIN_SECS(sbi));
++	e->reference = list_first_entry(&e->leases, struct envelope_lease, list);
+ 	e->active = true;
+ 	f2fs_info(sbi, "static backing envelope user=%u segments=%u free=%u",
+ 			e->user_limit, bitmap_weight(e->admitted, MAIN_SEGS(sbi)),
+@@ -482,3 +541,319 @@
+ 	f2fs_backing_destroy(sbi);
+ 	return err;
+ }
++
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Appended to v5 backing-envelope.c by the incremental patch generator. */
++static bool growth_writable(struct f2fs_sb_info *sbi)
++{
++	return !f2fs_readonly(sbi->sb) && !f2fs_cp_error(sbi) &&
++		!is_sbi_flag_set(sbi, SBI_IS_CLOSE) &&
++		!is_sbi_flag_set(sbi, SBI_IS_SHUTDOWN) &&
++		!is_sbi_flag_set(sbi, SBI_NEED_FSCK) &&
++		!is_sbi_flag_set(sbi, SBI_POR_DOING);
++}
++
++static void growth_queue_locked(struct f2fs_backing_envelope *e)
++{
++	if (growth_writable(e->sbi) &&
++			(!e->backoff || time_after_eq(jiffies, e->retry_after)) &&
++			f2fs_growth_queue(&e->growth)) {
++		e->backoff = false;
++		queue_work(system_unbound_wq, &e->growth_work);
++	}
++}
++
++/* A successful get_new_segment consumed a truly free section. The caller
++ * still owns segmap_lock. Checkpoint's in-memory log restoration bypasses it. */
++void f2fs_backing_section_taken_locked(struct f2fs_sb_info *sbi)
++{
++	struct f2fs_backing_envelope *e = sbi->backing_envelope;
++
++	if (f2fs_backing_active(sbi) && e->free_sections <= e->growth_watermark)
++		growth_queue_locked(e);
++}
++
++bool f2fs_backing_write_extent(struct f2fs_sb_info *sbi, block_t block,
++		unsigned int nr)
++{
++	return !f2fs_backing_active(sbi) ||
++		f2fs_growth_write_extent(block, nr, MAIN_BLKADDR(sbi), MAIN_SEGS(sbi),
++				BLKS_PER_SEG(sbi), sbi->backing_envelope->admitted);
++}
++
++void f2fs_backing_pressure(struct f2fs_sb_info *sbi)
++{
++	struct f2fs_backing_envelope *e = sbi->backing_envelope;
++
++	if (!f2fs_backing_active(sbi))
++		return;
++	spin_lock(&FREE_I(sbi)->segmap_lock);
++	growth_queue_locked(e);
++	spin_unlock(&FREE_I(sbi)->segmap_lock);
++}
++
++void f2fs_backing_growth_online(struct f2fs_sb_info *sbi)
++{
++	if (!f2fs_backing_active(sbi))
++		return;
++	spin_lock(&FREE_I(sbi)->segmap_lock);
++	f2fs_growth_open(&sbi->backing_envelope->growth);
++	spin_unlock(&FREE_I(sbi)->segmap_lock);
++}
++
++void f2fs_backing_growth_stop(struct f2fs_sb_info *sbi)
++{
++	struct f2fs_backing_envelope *e = sbi->backing_envelope;
++
++	if (!e || !e->active)
++		return;
++	spin_lock(&FREE_I(sbi)->segmap_lock);
++	f2fs_growth_stop(&e->growth);
++	spin_unlock(&FREE_I(sbi)->segmap_lock);
++	cancel_work_sync(&e->growth_work);
++	spin_lock(&FREE_I(sbi)->segmap_lock);
++	/* Pending work can be removed without ever entering growth_worker(). */
++	if (e->growth.phase == F2FS_GROWTH_QUEUED)
++		f2fs_growth_finish(&e->growth, false);
++	WARN_ON_ONCE(e->growth.phase != F2FS_GROWTH_CLOSED);
++	spin_unlock(&FREE_I(sbi)->segmap_lock);
++}
++
++static bool growth_live(struct f2fs_sb_info *sbi, struct growth_io *tx)
++{
++	struct f2fs_backing_envelope *e = sbi->backing_envelope;
++	bool live;
++
++	spin_lock(&FREE_I(sbi)->segmap_lock);
++	live = growth_writable(sbi) &&
++		f2fs_growth_can_publish(&e->growth, tx->section, tx->token);
++	spin_unlock(&FREE_I(sbi)->segmap_lock);
++	return live;
++}
++
++static bool growth_sit_free(struct f2fs_sb_info *sbi,
++		const struct f2fs_growth_range *r)
++{
++	unsigned int i, end = r->seg + r->nr_segs;
++
++	for (i = 0; i < NR_CURSEG_TYPE; i++) {
++		struct curseg_info *cs = CURSEG_I(sbi, i);
++
++		if ((cs->inited && cs->segno >= r->seg && cs->segno < end) ||
++				(cs->next_segno >= r->seg && cs->next_segno < end &&
++				 (cs->inited || cs->next_segno != 0)))
++			return false;
++	}
++	for (i = r->seg; i < end; i++) {
++		struct seg_entry *se = get_seg_entry(sbi, i);
++
++		if (se->valid_blocks || se->ckpt_valid_blocks ||
++				memchr_inv(se->cur_valid_map, 0, SIT_VBLOCK_MAP_SIZE) ||
++				memchr_inv(se->ckpt_valid_map, 0, SIT_VBLOCK_MAP_SIZE))
++			return false;
++	}
++	return true;
++}
++
++/* Both observations take the same locks. The SIT byte scan is outside the
++ * spinlock. The real maps can change independently (in-memory log save).
++ * All map ownership comparisons and publication therefore share segmap_lock. */
++static bool growth_section(struct f2fs_backing_envelope *e,
++		struct growth_io *tx, bool publish)
++{
++	struct f2fs_sb_info *sbi = e->sbi;
++	struct free_segmap_info *free_i = FREE_I(sbi);
++	struct f2fs_growth_range r;
++	unsigned int end, i;
++	bool ok = false;
++
++	if (!f2fs_growth_range(tx->section, MAIN_SEGS(sbi), SEGS_PER_SEC(sbi),
++			BLKS_PER_SEG(sbi), MAIN_BLKADDR(sbi), e->chunk_blocks,
++			e->chunks, &r))
++		return false;
++	end = r.seg + r.nr_segs;
++	f2fs_down_write(&SM_I(sbi)->curseg_lock);
++	down_read(&SIT_I(sbi)->sentry_lock);
++	if (!growth_sit_free(sbi, &r))
++		goto unlock_sit;
++	spin_lock(&free_i->segmap_lock);
++	if (!growth_writable(sbi) || e->growth.stopping ||
++			test_bit(tx->section, free_i->free_secmap) ||
++			find_next_bit(free_i->free_segmap, end, r.seg) < end ||
++			find_next_bit(e->admitted, end, r.seg) < end ||
++			!test_bit(tx->section, e->alloc_secmap) ||
++			find_next_zero_bit(e->alloc_segmap, end, r.seg) < end)
++		goto unlock_map;
++
++	if (!publish) {
++		tx->range = r;
++		tx->token = f2fs_growth_reserve(&e->growth, tx->section);
++		ok = tx->token != 0;
++		goto unlock_map;
++	}
++	if (r.seg != tx->range.seg || r.nr_segs != tx->range.nr_segs ||
++			r.chunk != tx->range.chunk || r.nr_chunks != tx->range.nr_chunks ||
++			!f2fs_growth_commit_map(&e->growth, tx->section, tx->token))
++		goto unlock_map;
++
++	/* No failing operation beyond this point. Transferred leases are KEEP
++	 * until regular teardown. Each parent retains its exact chunk bounds. */
++	list_splice_tail_init(&tx->leases, &e->leases);
++	for (i = r.seg; i < end; i++)
++		set_bit(i, e->admitted);
++	bitmap_clear(e->alloc_segmap, r.seg, r.nr_segs);
++	clear_bit(tx->section, e->alloc_secmap);
++	WRITE_ONCE(e->free_segments, e->free_segments + r.nr_segs);
++	WRITE_ONCE(e->free_sections, e->free_sections + 1);
++	e->admitted_blocks += (u64)r.nr_segs * BLKS_PER_SEG(sbi);
++	tx->new_limit = f2fs_envelope_limit(sbi->user_block_count,
++			e->admitted_blocks, (u64)overprovision_segments(sbi) * BLKS_PER_SEG(sbi));
++	ok = true;
++unlock_map:
++	spin_unlock(&free_i->segmap_lock);
++unlock_sit:
++	up_read(&SIT_I(sbi)->sentry_lock);
++	f2fs_up_write(&SM_I(sbi)->curseg_lock);
++	return ok;
++}
++
++static bool growth_choose(struct f2fs_backing_envelope *e, struct growth_io *tx)
++{
++	struct f2fs_sb_info *sbi = e->sbi;
++	unsigned int i, sections = MAIN_SECS(sbi);
++
++	for (i = 0; i < sections; i++) {
++		bool skip;
++
++		tx->section = e->cursor;
++		if (++e->cursor == sections)
++			e->cursor = 0;
++		spin_lock(&FREE_I(sbi)->segmap_lock);
++		if (e->growth.stopping || !growth_writable(sbi)) {
++			spin_unlock(&FREE_I(sbi)->segmap_lock);
++			break;
++		}
++		skip = test_bit(tx->section, FREE_I(sbi)->free_secmap) ||
++			test_bit(GET_SEG_FROM_SEC(sbi, tx->section), e->admitted);
++		spin_unlock(&FREE_I(sbi)->segmap_lock);
++		if (!skip && growth_section(e, tx, false))
++			return true;
++		cond_resched();
++	}
++	return false;
++}
++
++static int growth_prepare_section(struct f2fs_backing_envelope *e,
++		struct growth_io *tx)
++{
++	struct f2fs_sb_info *sbi = e->sbi;
++	struct dm_thin_backing_stats stats;
++	struct envelope_lease *item;
++	unsigned int first = tx->range.chunk, left = tx->range.nr_chunks;
++	u64 next = first, end = next + left;
++	int err;
++
++	if (!growth_live(sbi, tx))
++		return -ECANCELED;
++	/* Immutable first metadata lease attests the original mounted DM chain. */
++	if (e->reference->owner_section != NULL_SECNO ||
++			e->reference->first != 0 || e->reference->nr != 1)
++		return -ESTALE;
++	err = dm_thin_backing_query(e->reference->lease, &stats);
++	if (err)
++		return err;
++	tx->thin_id = stats.thin_id;
++	if (!growth_query_matches(e, tx, &stats, 0, 1))
++		return -ESTALE;
++	while (left) {
++		unsigned int nr = min(left, 64U);
++
++		if (!growth_live(sbi, tx))
++			return -ECANCELED;
++		err = envelope_prepare(sbi, first, nr, false, tx);
++		if (err)
++			return err;
++		first += nr;
++		left -= nr;
++		cond_resched();
++	}
++	if (!growth_live(sbi, tx))
++		return -ECANCELED;
++	err = blkdev_issue_flush(sbi->sb->s_bdev);
++	if (err)
++		return err;
++	list_for_each_entry(item, &tx->leases, list) {
++		if (!growth_live(sbi, tx))
++			return -ECANCELED;
++		if (item->owner_section != tx->section || item->first != next ||
++				!item->nr || item->nr > 64 || item->nr > end - next)
++			return -ESTALE;
++		err = dm_thin_backing_query(item->lease, &stats);
++		if (err)
++			return err;
++		if (!growth_query_matches(e, tx, &stats, item->first, item->nr))
++			return -ESTALE;
++		next += item->nr;
++	}
++	if (next != end)
++		return -ESTALE;
++	if (!growth_live(sbi, tx))
++		return -ECANCELED;
++	err = dm_thin_backing_query(e->reference->lease, &stats);
++	if (err)
++		return err;
++	return growth_query_matches(e, tx, &stats, 0, 1) ? 0 : -ESTALE;
++}
++
++static void growth_worker(struct work_struct *work)
++{
++	struct f2fs_backing_envelope *e = container_of(work,
++			struct f2fs_backing_envelope, growth_work);
++	struct f2fs_sb_info *sbi = e->sbi;
++	struct growth_io tx = { };
++	bool committed = false, writer;
++	int err = -EAGAIN;
++
++	INIT_LIST_HEAD(&tx.leases);
++	writer = sb_start_write_trylock(sbi->sb);
++	if (!writer)
++		goto finish;
++	if (!growth_choose(e, &tx))
++		goto finish;
++	err = growth_prepare_section(e, &tx);
++	if (!err) {
++		committed = growth_section(e, &tx, true);
++		if (committed) {
++			spin_lock(&sbi->stat_lock);
++			smp_store_release(&e->user_limit, tx.new_limit);
++			spin_unlock(&sbi->stat_lock);
++		} else {
++			err = -ECANCELED;
++		}
++	}
++	while (!list_empty(&tx.leases)) {
++		struct envelope_lease *item = list_last_entry(&tx.leases,
++				struct envelope_lease, list);
++		int cleanup;
++
++		list_del(&item->list);
++		cleanup = dm_thin_backing_release(item->lease, true);
++		if (!tx.cleanup && cleanup)
++			tx.cleanup = cleanup;
++		kfree(item);
++	}
++	f2fs_info(sbi, "backing growth section=%u token=%llu committed=%u err=%d cleanup=%d",
++			tx.section, tx.token, committed, err, tx.cleanup);
++finish:
++	spin_lock(&FREE_I(sbi)->segmap_lock);
++	if (tx.cleanup || (err && err != -EAGAIN && err != -ECANCELED && err != -ENOSPC))
++		f2fs_growth_stop(&e->growth);
++	if (err) {
++		e->backoff = true;
++		e->retry_after = jiffies + HZ;
++	}
++	WARN_ON_ONCE(!f2fs_growth_finish(&e->growth, committed));
++	spin_unlock(&FREE_I(sbi)->segmap_lock);
++	if (writer)
++		sb_end_write(sbi->sb);
++}
+--- a/fs/f2fs/data.c
++++ b/fs/f2fs/data.c
+@@ -4257,6 +4257,11 @@
+ 		if (WARN_ON_ONCE(map.m_pblk == NEW_ADDR))
+ 			return -EINVAL;
+ 
++		if ((flags & IOMAP_WRITE) && !f2fs_backing_write_extent(
++				F2FS_I_SB(inode), map.m_pblk, map.m_len)) {
++			set_sbi_flag(F2FS_I_SB(inode), SBI_NEED_FSCK);
++			return -EFSCORRUPTED;
++		}
+ 		iomap->length = F2FS_BLK_TO_BYTES(map.m_len);
+ 		iomap->type = IOMAP_MAPPED;
+ 		iomap->flags |= IOMAP_F_MERGED;
+--- a/fs/f2fs/f2fs.h
++++ b/fs/f2fs/f2fs.h
+@@ -2388,6 +2388,11 @@
+ bool f2fs_backing_active(struct f2fs_sb_info *sbi);
+ bool f2fs_backing_admitted(struct f2fs_sb_info *sbi, unsigned int segno);
+ void f2fs_backing_mount_probe(struct f2fs_sb_info *sbi);
++void f2fs_backing_pressure(struct f2fs_sb_info *sbi);
++void f2fs_backing_section_taken_locked(struct f2fs_sb_info *sbi);
++bool f2fs_backing_write_extent(struct f2fs_sb_info *sbi, block_t block, unsigned int nr);
++void f2fs_backing_growth_online(struct f2fs_sb_info *sbi);
++void f2fs_backing_growth_stop(struct f2fs_sb_info *sbi);
+ block_t f2fs_effective_user_blocks(struct f2fs_sb_info *sbi);
+ unsigned long *f2fs_backing_segmap(struct f2fs_sb_info *sbi);
+ unsigned long *f2fs_backing_secmap(struct f2fs_sb_info *sbi);
+@@ -2469,6 +2474,8 @@
+ 	sbi->total_valid_block_count += (block_t)(*count);
+ 
+ 	spin_unlock(&sbi->stat_lock);
++	if (diff >= -(s64)BLKS_PER_SEC(sbi))
++		f2fs_backing_pressure(sbi);
+ 
+ 	if (unlikely(release)) {
+ 		percpu_counter_sub(&sbi->alloc_valid_block_count, release);
+@@ -2478,6 +2485,7 @@
+ 	return 0;
+ 
+ enospc:
++	f2fs_backing_pressure(sbi);
+ 	percpu_counter_sub(&sbi->alloc_valid_block_count, release);
+ release_quota:
+ 	dquot_release_reservation_block(inode, release);
+@@ -2783,6 +2791,7 @@
+ 
+ 	if (unlikely(valid_block_count > avail_user_block_count)) {
+ 		spin_unlock(&sbi->stat_lock);
++		f2fs_backing_pressure(sbi);
+ 		goto enospc;
+ 	}
+ 
+@@ -2799,6 +2808,8 @@
+ 	sbi->total_valid_node_count++;
+ 	sbi->total_valid_block_count++;
+ 	spin_unlock(&sbi->stat_lock);
++	if (avail_user_block_count - valid_block_count <= BLKS_PER_SEC(sbi))
++		f2fs_backing_pressure(sbi);
+ 
+ 	if (inode) {
+ 		if (is_inode)
+--- /dev/null
++++ b/fs/f2fs/f2fs_backing_growth_core.h
+@@ -0,0 +1,146 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef F2FS_BACKING_GROWTH_CORE_H
++#define F2FS_BACKING_GROWTH_CORE_H
++
++/* Serialized by the mount's segmap_lock. Only the one work item calls
++ * reserve/commit/finish. A stop is permanent for this mount instance. */
++enum f2fs_growth_phase {
++	F2FS_GROWTH_CLOSED,
++	F2FS_GROWTH_IDLE,
++	F2FS_GROWTH_QUEUED,
++	F2FS_GROWTH_PREPARING,
++	F2FS_GROWTH_COMMITTED,
++};
++
++struct f2fs_growth_state {
++	enum f2fs_growth_phase phase;
++	unsigned int section;
++	unsigned long long generation;
++	int stopping, invalidated;
++};
++
++static inline void f2fs_growth_open(struct f2fs_growth_state *s)
++{
++	if (!s->stopping && s->phase == F2FS_GROWTH_CLOSED)
++		s->phase = F2FS_GROWTH_IDLE;
++}
++
++static inline void f2fs_growth_stop(struct f2fs_growth_state *s)
++{
++	s->stopping = 1;
++	if (s->phase <= F2FS_GROWTH_IDLE)
++		s->phase = F2FS_GROWTH_CLOSED;
++}
++
++static inline int f2fs_growth_queue(struct f2fs_growth_state *s)
++{
++	if (s->stopping || s->phase != F2FS_GROWTH_IDLE)
++		return 0;
++	s->phase = F2FS_GROWTH_QUEUED;
++	return 1;
++}
++
++static inline unsigned long long f2fs_growth_reserve(struct f2fs_growth_state *s,
++		unsigned int section)
++{
++	if (s->stopping || s->phase != F2FS_GROWTH_QUEUED ||
++			s->generation == ~0ULL)
++		return 0;
++	s->section = section;
++	s->invalidated = 0;
++	s->phase = F2FS_GROWTH_PREPARING;
++	return ++s->generation;
++}
++
++static inline void f2fs_growth_inuse(struct f2fs_growth_state *s,
++		unsigned int section)
++{
++	if (s->phase == F2FS_GROWTH_PREPARING && s->section == section)
++		s->invalidated = 1;
++}
++
++static inline int f2fs_growth_can_publish(const struct f2fs_growth_state *s,
++		unsigned int section, unsigned long long generation)
++{
++	return s->phase == F2FS_GROWTH_PREPARING && !s->stopping &&
++		!s->invalidated && s->section == section && s->generation == generation;
++}
++
++static inline int f2fs_growth_commit_map(struct f2fs_growth_state *s,
++		unsigned int section, unsigned long long generation)
++{
++	if (!f2fs_growth_can_publish(s, section, generation))
++		return 0;
++	s->phase = F2FS_GROWTH_COMMITTED;
++	return 1;
++}
++
++static inline int f2fs_growth_finish(struct f2fs_growth_state *s,
++		int budget_published)
++{
++	if (s->phase < F2FS_GROWTH_QUEUED ||
++			(s->phase == F2FS_GROWTH_COMMITTED) != !!budget_published)
++		return 0;
++	s->phase = s->stopping ? F2FS_GROWTH_CLOSED : F2FS_GROWTH_IDLE;
++	return 1;
++}
++
++struct f2fs_growth_range {
++	unsigned int seg, nr_segs, chunk, nr_chunks;
++};
++
++/* The existing v5 F2FS/DM helpers index segments and chunks with u32.
++ * Widen before multiplying. The two block products each fit in u64 once
++ * the end segment has been bounded by the u32 main segment count. */
++static inline int f2fs_growth_range(unsigned int section, unsigned int main_segs,
++		unsigned int segs_per_sec, unsigned int blocks_per_seg,
++		unsigned int main_block, unsigned int chunk_blocks,
++		unsigned int total_chunks, struct f2fs_growth_range *out)
++{
++	unsigned long long seg = (unsigned long long)section * segs_per_sec;
++	unsigned long long start, length, first, count;
++
++	if (!segs_per_sec || !blocks_per_seg || !chunk_blocks ||
++			seg + segs_per_sec > main_segs)
++		return 0;
++	start = seg * blocks_per_seg + main_block;
++	length = (unsigned long long)segs_per_sec * blocks_per_seg;
++	if (start % chunk_blocks || length % chunk_blocks)
++		return 0;
++	first = start / chunk_blocks;
++	count = length / chunk_blocks;
++	if (first > total_chunks || count > total_chunks - first)
++		return 0;
++	out->seg = (unsigned int)seg;
++	out->nr_segs = segs_per_sec;
++	out->chunk = (unsigned int)first;
++	out->nr_chunks = (unsigned int)count;
++	return 1;
++}
++
++/* A cached direct-write extent can span several segments. Every segment
++ * must be admitted, including any interior ones. Bits only grow this mount. */
++static inline int f2fs_growth_write_extent(unsigned int block, unsigned int nr,
++		unsigned int main_block, unsigned int main_segs,
++		unsigned int blocks_per_seg, const unsigned long *admitted)
++{
++	unsigned long long end = (unsigned long long)block + nr;
++	unsigned int seg, last;
++
++	if (!nr || !blocks_per_seg || block < main_block || end > (1ULL << 32) ||
++			end - main_block > (unsigned long long)main_segs * blocks_per_seg)
++		return 0;
++	seg = (block - main_block) / blocks_per_seg;
++	last = (unsigned int)(end - 1 - main_block) / blocks_per_seg;
++	for (; seg <= last; seg++) {
++#ifdef __KERNEL__
++		if (!test_bit(seg, admitted))
++#else
++		const unsigned int width = sizeof(*admitted) * 8;
++		if (!(admitted[seg / width] & (1UL << (seg % width))))
++#endif
++			return 0;
++	}
++	return 1;
++}
++#endif
+--- a/fs/f2fs/file.c
++++ b/fs/f2fs/file.c
+@@ -2381,6 +2381,7 @@
+ 		ret = freeze_bdev(sb->s_bdev);
+ 		if (ret)
+ 			goto out;
++		f2fs_backing_growth_stop(sbi);
+ 		f2fs_stop_checkpoint(sbi, false, STOP_CP_REASON_SHUTDOWN);
+ 		thaw_bdev(sb->s_bdev);
+ 		break;
+@@ -2392,16 +2393,20 @@
+ 				ret = 0;
+ 			goto out;
+ 		}
++		f2fs_backing_growth_stop(sbi);
+ 		f2fs_stop_checkpoint(sbi, false, STOP_CP_REASON_SHUTDOWN);
+ 		break;
+ 	case F2FS_GOING_DOWN_NOSYNC:
++		f2fs_backing_growth_stop(sbi);
+ 		f2fs_stop_checkpoint(sbi, false, STOP_CP_REASON_SHUTDOWN);
+ 		break;
+ 	case F2FS_GOING_DOWN_METAFLUSH:
+ 		f2fs_sync_meta_pages(sbi, META, LONG_MAX, FS_META_IO);
++		f2fs_backing_growth_stop(sbi);
+ 		f2fs_stop_checkpoint(sbi, false, STOP_CP_REASON_SHUTDOWN);
+ 		break;
+ 	case F2FS_GOING_DOWN_NEED_FSCK:
++		f2fs_backing_growth_stop(sbi);
+ 		set_sbi_flag(sbi, SBI_NEED_FSCK);
+ 		set_sbi_flag(sbi, SBI_CP_DISABLED_QUICK);
+ 		set_sbi_flag(sbi, SBI_IS_DIRTY);
+--- a/fs/f2fs/segment.c
++++ b/fs/f2fs/segment.c
+@@ -2748,7 +2748,7 @@
+ 	unsigned int total_zones = MAIN_SECS(sbi) / sbi->secs_per_zone;
+ 	unsigned int hint = GET_SEC_FROM_SEG(sbi, *newseg);
+ 	unsigned int old_zoneno = GET_ZONE_FROM_SEG(sbi, *newseg);
+-	bool init = true;
++	bool init = true, took_section;
+ 	int i;
+ 	int ret = 0;
+ 
+@@ -2843,7 +2843,10 @@
+ 		ret = -EAGAIN;
+ 		goto out_unlock;
+ 	}
++	took_section = !test_bit(GET_SEC_FROM_SEG(sbi, segno), free_i->free_secmap);
+ 	__set_inuse(sbi, segno);
++	if (took_section)
++		f2fs_backing_section_taken_locked(sbi);
+ 	*newseg = segno;
+ out_unlock:
+ 	spin_unlock(&free_i->segmap_lock);
+--- a/fs/f2fs/super.c
++++ b/fs/f2fs/super.c
+@@ -5060,6 +5060,7 @@
+ 	cleancache_init_fs(sb);
+ 
+ 	sbi->umount_lock_holder = NULL;
++	f2fs_backing_growth_online(sbi);
+ 	return 0;
+ 
+ sync_free_meta:
+@@ -5163,6 +5164,8 @@
+ {
+ 	struct f2fs_sb_info *sbi = F2FS_SB(sb);
+ 
++	if (sbi)
++		f2fs_backing_growth_stop(sbi);
+ 	if (sb->s_root) {
+ 		sbi->umount_lock_holder = current;
+ 

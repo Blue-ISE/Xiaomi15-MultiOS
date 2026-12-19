@@ -1,0 +1,62 @@
+name: 故障报告
+description: 报告可复现错误、构建失败或文档问题。
+title: "[故障] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这里是公开讨论区。安全问题请走 SECURITY.md 中的私密渠道。
+        请只填脱敏信息，不要上传原始日志、账号、序列号、分区表、密钥或镜像。
+  - type: input
+    id: revision
+    attributes:
+      label: 项目版本
+      description: 填写分支、提交号或源码包版本。
+    validations:
+      required: true
+  - type: dropdown
+    id: environment
+    attributes:
+      label: 在哪种环境观察到问题
+      options:
+        - 主机测试
+        - 隔离虚拟机
+        - 真机
+        - 文档或其他
+    validations:
+      required: true
+  - type: textarea
+    id: platform
+    attributes:
+      label: 环境版本
+      description: 只写必要的系统、工具链版本或通用机型与 ROM 版本。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 最小复现步骤
+      description: 说明操作顺序和复现频率。无需重复有数据风险的操作。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期结果
+      description: 描述正常情况下应该发生什么。
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+      description: 描述失败阶段、错误摘要和已做过的对照。请勿上传原始现场。
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 公开前确认
+      options:
+        - label: 已检查内容和附件，不含个人信息、设备唯一标识、敏感数据或未公开的安全问题。
+          required: true
